@@ -51,6 +51,12 @@ MAX_WAIT_SECONDS = 25.0
 MAX_AUTO_APPROVALS_PER_TASK = 10
 # 终态落盘与通知：needs_approval 是可续跑的暂停态，不落盘、不通知。
 TERMINAL_LAND_STATUSES = ("completed", "needs_input", "failed")
+# 额度/频控错误码（与 agx_cli.format_error_code 的提示保持同一组），命中时任务标记 quota_limited。
+QUOTA_ERROR_CODES = frozenset({"429", "8", "1030", "1037", "1087", "RESOURCE_EXHAUSTED"})
+# 会话预热池：上限、每条预热会话的启动提示。
+MAX_POOL_SIZE = 8
+MAX_POOL_PREPARE_COUNT = 5
+POOL_PRIME_PROMPT = "（会话预热）请只回复 OK，不要调用任何工具或执行任何操作。"
 MAX_RESULT_FILE_CHARS = 200_000
 # inline_local_files 解析 @path 的基准目录路径层级上限。
 MAX_INLINE_PROJECT_DIR_DEPTH = 64
@@ -502,6 +508,65 @@ def _notify_task_done(task: dict[str, Any]) -> bool:
         return False
 
 
+def _pool_file() -> Path:
+    return ga.BASE_DIR / "task_pool.json"
+
+
+@contextmanager
+def _pool_flock() -> Iterator[None]:
+    """会话池文件的进程间排他锁（与任务账本同一套 fcntl.flock 做法）。"""
+    lock_path = _pool_file().with_name(".task_pool.lock")
+    with open(lock_path, "a+", encoding="utf-8") as lh:
+        fcntl.flock(lh.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lh.fileno(), fcntl.LOCK_UN)
+
+
+def _read_pool_unlocked() -> list[str]:
+    try:
+        data = json.loads(_pool_file().read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return []
+    return [str(x) for x in data.get("conversation_ids", []) if isup.CONV_ID_RE.match(str(x))]
+
+
+def _write_pool_unlocked(ids: list[str]) -> None:
+    tmp = _pool_file().with_name(f".task_pool.tmp_{os.getpid()}")
+    tmp.write_text(json.dumps({"conversation_ids": ids[-MAX_POOL_SIZE:]}, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.chmod(tmp, 0o600)
+    tmp.replace(_pool_file())
+
+
+def _pool_pop() -> str:
+    """FIFO 取出一条预热会话 id；池空返回空串。"""
+    with _pool_flock():
+        ids = _read_pool_unlocked()
+        if not ids:
+            return ""
+        _write_pool_unlocked(ids[1:])
+        return ids[0]
+
+
+def _pool_push(conv_id: str) -> None:
+    if not isup.CONV_ID_RE.match(conv_id):
+        return
+    with _pool_flock():
+        ids = _read_pool_unlocked()
+        if conv_id not in ids:
+            _write_pool_unlocked([*ids, conv_id])
+
+
+def _pool_size() -> int:
+    with _pool_flock():
+        return len(_read_pool_unlocked())
+
+
+def _is_quota_error(err: Any) -> bool:
+    return isinstance(err, dict) and str(err.get("code") or "").strip() in QUOTA_ERROR_CODES
+
+
 def _append_worker_log(task_id: str, line: str) -> None:
     """向任务 Worker 日志追加一行脱敏诊断（文件由 _spawn_detached_worker 创建，0600）。"""
     try:
@@ -722,6 +787,7 @@ def run_detached_worker(task_id: str, worker_token: str) -> int:
         final_status = _derive_terminal_status(ok, prompts, cancelled)
 
         err_list: list[str] = []
+        quota_limited = any(_is_quota_error(e) for e in (summary.get("errors") or []))
         for e in summary.get("errors") or []:
             if isinstance(e, dict):
                 cs = ga.format_error_code(e)
@@ -761,6 +827,7 @@ def run_detached_worker(task_id: str, worker_token: str) -> int:
             cur["code_blocks"] = code_blocks
             cur["interactive_prompts"] = prompts
             cur["errors"] = err_list
+            cur["quota_limited"] = quota_limited
             cur["updated_at"] = _utc_now_iso()
             rounds = list(cur.get("rounds") or [])
             rounds.append({
@@ -773,6 +840,9 @@ def run_detached_worker(task_id: str, worker_token: str) -> int:
                 "completed_at": cur["updated_at"],
             })
             cur["rounds"] = rounds[-20:]
+            if final_status == "completed" and req_cfg.get("pool_prime") and cur.get("conversation_id"):
+                _pool_push(str(cur["conversation_id"]))
+                _append_worker_log(tid, f"[pool] 预热会话已入池: {cur['conversation_id']}")
             if final_status in TERMINAL_LAND_STATUSES:
                 cur["result_path"] = _land_task_result(cur)
                 if not cur.get("notified") and _notify_task_done(cur):
@@ -849,6 +919,10 @@ def _public_task_view(task: dict[str, Any], *, max_text_chars: int = 16000) -> d
         view["result_path"] = str(task["result_path"])
     if task.get("approvals_auto"):
         view["approvals_auto"] = list(task["approvals_auto"])
+    if task.get("quota_limited"):
+        view["quota_limited"] = True
+    if task.get("pool_conv_reused"):
+        view["pool_conv_reused"] = True
     if status == "running":
         view["live_thoughts"] = list(task.get("live_thoughts") or [])[-6:]
         view["live_statuses"] = list(task.get("live_statuses") or [])[-6:]
@@ -1040,6 +1114,10 @@ def _tool_task_start(args: dict[str, Any]) -> dict[str, Any]:
     timeout_s = max(MIN_TIMEOUT_SECONDS, min(int(args.get("timeout", def_to) or def_to), MAX_TIMEOUT_SECONDS))
     wait_s = max(0.0, min(float(args.get("wait_seconds", 0.0) or 0.0), MAX_WAIT_SECONDS))
     conv_target = str(args.get("conversation") or "").strip()
+    pool_conv_reused = False
+    if not conv_target:
+        conv_target = _pool_pop()
+        pool_conv_reused = bool(conv_target)
     auto_confirm = bool(args.get("auto_confirm", False))
     inline_local_files = bool(args.get("inline_local_files", False))
     project_dir = str(args.get("project_dir") or "").strip()
@@ -1073,7 +1151,9 @@ def _tool_task_start(args: dict[str, Any]) -> dict[str, Any]:
             "auto_confirm": auto_confirm,
             "inline_local_files": inline_local_files,
             "project_dir": project_dir,
+            "pool_prime": bool(args.get("pool_prime", False)),
         },
+        "pool_conv_reused": pool_conv_reused,
         "rounds": [],
         "live_thoughts": [],
         "live_statuses": [],
@@ -1090,6 +1170,22 @@ def _tool_task_start(args: dict[str, Any]) -> dict[str, Any]:
     if wait_s > 0:
         task_doc = _wait_task_briefly(task_id, wait_s)
     return _public_task_view(task_doc)
+
+
+def _tool_task_prepare(args: dict[str, Any]) -> dict[str, Any]:
+    """预热会话池：派发 N 条只回复 OK 的微型任务，完成后其会话 id 入池，供后续 agx_task_start 复用。"""
+    _cleanup_expired_tasks()
+    try:
+        count = int(args.get("count", 2) or 2)
+    except (TypeError, ValueError):
+        raise ValueError("`count` 必须是 1-5 的整数。")
+    if not 1 <= count <= MAX_POOL_PREPARE_COUNT:
+        raise ValueError(f"`count` 必须在 1-{MAX_POOL_PREPARE_COUNT} 之间。")
+    started: list[dict[str, Any]] = []
+    for _ in range(count):
+        view = _tool_task_start({"prompt": POOL_PRIME_PROMPT, "pool_prime": True, "wait_seconds": 0})
+        started.append({"task_id": view.get("task_id", ""), "status": view.get("status", "")})
+    return {"prepared": started, "pool_size_now": _pool_size(), "note": "预热任务完成后会话自动入池；agx_task_start 未指定 conversation 时按 FIFO 复用。"}
 
 
 def _tool_task_status(args: dict[str, Any]) -> dict[str, Any]:
@@ -1744,6 +1840,18 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": True},
     },
     {
+        "name": "agx_task_prepare",
+        "description": "预热 N 条后台会话（每条只回复 OK），完成后入池；后续 agx_task_start 未指定 conversation 时按 FIFO 复用，省去冷启动。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "count": {"type": "integer", "minimum": 1, "maximum": MAX_POOL_PREPARE_COUNT, "default": 2, "description": "预热会话数量（默认 2）"},
+            },
+            "additionalProperties": False,
+        },
+        "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": True},
+    },
+    {
         "name": "agx_task_status",
         "description": "只读查询异步任务进度与结果（状态：running / needs_input / needs_approval / completed / failed / cancelled）；不传 task_id 则列出近期本地任务。",
         "inputSchema": {
@@ -1854,6 +1962,7 @@ _TOOL_HANDLERS = {
     "agx_conversations_list": _tool_conversations_list,
     "agx_conversation_read": _tool_conversation_read,
     "agx_task_start": _tool_task_start,
+    "agx_task_prepare": _tool_task_prepare,
     "agx_task_status": _tool_task_status,
     "agx_task_reply": _tool_task_reply,
     "agx_task_cancel": _tool_task_cancel,

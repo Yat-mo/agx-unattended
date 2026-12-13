@@ -96,9 +96,9 @@ class WorkerLoopTests(unittest.TestCase):
     def test_auto_confirm_submits_allow_and_continues_until_done(self) -> None:
         pending = {"prompt": "跑测试", "timeout": 60, "auto_confirm": True}
         turns = [
-            {"ok": True, "summary": {"interactive_prompts": [_action_card()], "conversationId": "c_1",
+            {"ok": True, "summary": {"interactive_prompts": [_action_card()], "conversationId": "c_aaaa00001111",
                                      "requestId": "r_1", "responseId": "p_1"}},
-            {"ok": True, "summary": {"text": "ALL TESTS PASSED", "conversationId": "c_1",
+            {"ok": True, "summary": {"text": "ALL TESTS PASSED", "conversationId": "c_aaaa00001111",
                                      "requestId": "r_2", "responseId": "p_2"}},
         ]
         task = self._run_worker(pending, turns)
@@ -234,3 +234,71 @@ class TaskStartPlumbingTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PoolAndQuotaTests(unittest.TestCase):
+    def setUp(self) -> None:
+        with ms._pool_flock():
+            ms._write_pool_unlocked([])
+
+    def test_pool_is_fifo_dedup_and_rejects_non_conversation_ids(self) -> None:
+        ms._pool_push("c_aaa11112222")
+        ms._pool_push("c_aaa11112222")
+        ms._pool_push("not-a-conv")
+        self.assertEqual(ms._pool_size(), 1)
+        ms._pool_push("c_bbb33334444")
+        self.assertEqual(ms._pool_pop(), "c_aaa11112222")
+        self.assertEqual(ms._pool_pop(), "c_bbb33334444")
+        self.assertEqual(ms._pool_pop(), "")
+
+    def _prime_worker(self, pending: dict, turns: list[dict]) -> dict:
+        task_id = "gt_pool_prime"
+        _write_task(task_id, "tok", pending)
+        ms._task_log_path(task_id).write_text("", encoding="utf-8")
+        with mock.patch.object(ms, "_load_auth_or_auto_refresh", return_value=({"logged_in": True}, "cookie")), \
+             mock.patch.object(ms.ga, "stream_gemini_turn", side_effect=lambda *a, **k: turns[0]):
+            ms.run_detached_worker(task_id, "tok")
+        with ms._task_flock(task_id):
+            return ms._read_task_unlocked(task_id)
+
+    def test_completed_prime_task_pushes_its_conversation_into_the_pool(self) -> None:
+        task = self._prime_worker({"prompt": "warm", "pool_prime": True, "timeout": 60},
+                                  [{"ok": True, "summary": {"text": "OK", "conversationId": "c_aaaa00001111"}}])
+        self.assertEqual(task["status"], "completed")
+        self.assertEqual(ms._pool_size(), 1)
+        self.assertEqual(ms._pool_pop(), "c_aaaa00001111")
+
+    def test_quota_error_marks_the_task(self) -> None:
+        task = self._prime_worker({"prompt": "heavy", "timeout": 60},
+                                  [{"ok": False, "summary": {"errors": [{"code": "429", "message": "quota"}]}}])
+        self.assertEqual(task["status"], "failed")
+        self.assertTrue(task["quota_limited"])
+        self.assertTrue(ms._public_task_view(task).get("quota_limited"))
+
+    def test_start_reuses_a_pooled_conversation_when_none_is_given(self) -> None:
+        ms._pool_push("c_bbbb00002222")
+        with mock.patch.object(ms, "_cleanup_expired_tasks"), \
+             mock.patch.object(ms, "_load_auth_or_auto_refresh", return_value=({"logged_in": True}, "cookie")), \
+             mock.patch.object(ms, "_spawn_detached_worker", return_value=1):
+            view = ms._tool_task_start({"prompt": "real work"})
+        self.assertTrue(view.get("pool_conv_reused"))
+        with ms._task_flock(view["task_id"]):
+            task = ms._read_task_unlocked(view["task_id"])
+        self.assertEqual(task["pending_request"]["conversation_target"], "c_bbbb00002222")
+        self.assertEqual(ms._pool_size(), 0)
+
+    def test_prepare_spawns_priming_tasks(self) -> None:
+        with mock.patch.object(ms, "_cleanup_expired_tasks"), \
+             mock.patch.object(ms, "_load_auth_or_auto_refresh", return_value=({"logged_in": True}, "cookie")), \
+             mock.patch.object(ms, "_spawn_detached_worker", return_value=1) as spawn:
+            result = ms._tool_task_prepare({"count": 2})
+            with self.assertRaises(ValueError):
+                ms._tool_task_prepare({"count": 9})
+        self.assertEqual(len(result["prepared"]), 2)
+        self.assertEqual(spawn.call_count, 2)
+        with ms._task_flock(result["prepared"][0]["task_id"]):
+            task = ms._read_task_unlocked(result["prepared"][0]["task_id"])
+        self.assertTrue(task["pending_request"]["pool_prime"])
+
+    def test_tool_list_contains_prepare(self) -> None:
+        self.assertIn("agx_task_prepare", {t["name"] for t in ms.TOOL_DEFINITIONS})
