@@ -7,10 +7,13 @@
 - 兼容长驻 MCP 客户端与短生命周期按需 stdio 调用器：
   每个异步任务均写入 0600 持久化账本并使用独立脱离会话（start_new_session=True）子进程执行，
   单次 stdio 进程退出后，后台 Worker 仍可稳定跑完长程 Carbon Deep Think 任务。
-- 安全门禁：遇到 154 高危操作确认卡时任务强制进入 `needs_approval`，必须显式传
-  `user_confirmed=true` 才允许提交决定，严禁 MCP 层静默代签。
-- 本地文件隔离契约：MCP 层严格不解析、不自动内联提示词中的 `@file` 本地路径，
-  防止远端网页内容通过间接提示词注入诱导读取本地源码外传。
+- 安全门禁：遇到 154 高危操作确认卡时任务默认强制进入 `needs_approval`，必须显式传
+  `user_confirmed=true` 才允许提交决定，严禁 MCP 层静默代签；仅当调用方显式传入
+  `auto_confirm=true` 时，Worker 才自动提交卡片的“允许”按钮并继续下一轮，且每次自动确认
+  都登记到任务账本 `approvals_auto` 与任务日志（达到上限后回落为 needs_approval 人工门禁）。
+- 本地文件隔离契约：MCP 层默认不解析、不自动内联提示词中的 `@file` 本地路径，
+  防止远端网页内容通过间接提示词注入诱导读取本地源码外传；仅当调用方显式传入
+  `inline_local_files=true` 时，才按任务 `project_dir` 解析并内联（仍拦截凭据文件、二进制与超限文件）。
 """
 
 from __future__ import annotations
@@ -44,6 +47,13 @@ RELAY_TTL_SECONDS = 30 * 86400
 MAX_TIMEOUT_SECONDS = 3600
 MIN_TIMEOUT_SECONDS = 30
 MAX_WAIT_SECONDS = 25.0
+# auto_confirm 单任务最多自动放行 154 确认卡的次数；超过后回落为 needs_approval 人工门禁。
+MAX_AUTO_APPROVALS_PER_TASK = 10
+# 终态落盘与通知：needs_approval 是可续跑的暂停态，不落盘、不通知。
+TERMINAL_LAND_STATUSES = ("completed", "needs_input", "failed")
+MAX_RESULT_FILE_CHARS = 200_000
+# inline_local_files 解析 @path 的基准目录路径层级上限。
+MAX_INLINE_PROJECT_DIR_DEPTH = 64
 
 _REDACT_KEYS = tuple(ga.GOOGLE_SESSION_COOKIE_KEYS) + ("X-Framework-XSRF-Token", "SNlM0e")
 _SENSITIVE_TEXT_RE = re.compile(
@@ -420,6 +430,128 @@ def _derive_terminal_status(ok: bool, prompts: list[dict[str, Any]], cancelled: 
     return "completed"
 
 
+def _results_dir() -> Path:
+    d = ga.BASE_DIR / "results"
+    d.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(d, 0o700)
+    except OSError:
+        pass
+    return d
+
+
+def _render_result_markdown(task: dict[str, Any]) -> str:
+    req = task.get("pending_request") or {}
+    lines = [
+        f"# agx task {task.get('task_id', '')}",
+        "",
+        f"- 状态: {task.get('status', '')}",
+        f"- 模型: {task.get('model_actual') or req.get('model') or ''}",
+        f"- 开始: {task.get('created_at', '')}",
+        f"- 结束: {task.get('updated_at', '')}",
+        f"- 会话: {task.get('conversation_id') or ''}",
+        "",
+        "## 提示词",
+        "",
+        str(req.get("prompt") or ""),
+        "",
+        "## 回复",
+        "",
+        str(task.get("display_text") or task.get("text") or "")[:MAX_RESULT_FILE_CHARS],
+    ]
+    approvals = list(task.get("approvals_auto") or [])
+    if approvals:
+        lines += ["", "## 自动放行的确认卡", ""]
+        lines += [f"- {a.get('at', '')} {a.get('title', '')} -> {a.get('choice', '')}" for a in approvals]
+    errors = [e for e in (task.get("errors") or []) if e]
+    if errors:
+        lines += ["", "## 错误", ""] + [f"- {e}" for e in errors]
+    return "\n".join(lines) + "\n"
+
+
+def _land_task_result(task: dict[str, Any]) -> str:
+    """把终态任务写成 results/<task_id>.md（0600），返回绝对路径；失败时返回空串且不影响任务状态。"""
+    try:
+        path = _results_dir() / f"{_validate_task_id(str(task.get('task_id') or ''))}.md"
+        tmp = path.with_name(f"{path.name}.tmp_{os.getpid()}")
+        tmp.write_text(_render_result_markdown(task), encoding="utf-8")
+        os.chmod(tmp, 0o600)
+        tmp.replace(path)
+        return str(path)
+    except (OSError, ValueError):
+        return ""
+
+
+def _notify_task_done(task: dict[str, Any]) -> bool:
+    """macOS 通知一次（AGX_NOTIFY=0 关闭；非 macOS 恒为 False）。"""
+    if sys.platform != "darwin" or os.environ.get("AGX_NOTIFY", "1").strip() == "0":
+        return False
+    try:
+        status = str(task.get("status") or "")
+        title = f"agx {status}"
+        body = str(task.get("display_text") or task.get("text") or task.get("errors") or "")[:180].replace("\n", " ")
+        subprocess.run(
+            ["osascript", "-e", f'display notification "{body}" with title "{title}"'],
+            timeout=5,
+            check=False,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        return True
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def _append_worker_log(task_id: str, line: str) -> None:
+    """向任务 Worker 日志追加一行脱敏诊断（文件由 _spawn_detached_worker 创建，0600）。"""
+    try:
+        log_p = _task_log_path(task_id)
+        if not log_p.exists():
+            return
+        with log_p.open("a", encoding="utf-8", errors="replace") as fh:
+            fh.write(_redact_diagnostic(line).rstrip("\n") + "\n")
+    except OSError:
+        pass
+
+
+def _pick_auto_confirm_choice(action_card: dict[str, Any]) -> str:
+    """选取 154 确认卡的“允许”按钮提交值：优先 role=primary 且语义为放行的按钮，否则退回第一个 primary / 第一个按钮。"""
+    options = [o for o in (action_card.get("options") or []) if isinstance(o, dict)]
+    primary = [o for o in options if str(o.get("role") or "") == "primary"]
+    allow_like = re.compile(r"^(允许|allow|permit|approve|confirm|yes|ok|好的|同意|run|继续|continue)$", re.I)
+
+    def _value(o: dict[str, Any]) -> str:
+        return str(o.get("value") or o.get("label") or "").strip()
+
+    for o in primary:
+        if allow_like.fullmatch(_value(o)) or allow_like.fullmatch(str(o.get("label") or "").strip()):
+            return _value(o)
+    if primary:
+        return _value(primary[0])
+    return _value(options[0]) if options else ""
+
+
+def _resolve_inline_project_dir(raw_dir: Any) -> Path:
+    """校验 inline_local_files 的 @path 基准目录：必须是已存在的真实目录，拒绝符号链接与过深路径。"""
+    raw = str(raw_dir or "").strip()
+    if not raw:
+        return Path.cwd()
+    cand = Path(raw).expanduser()
+    if not cand.is_absolute():
+        cand = (Path.cwd() / cand).resolve(strict=False)
+    if len(cand.parts) > MAX_INLINE_PROJECT_DIR_DEPTH:
+        raise ValueError("`project_dir` 路径层级过深。")
+    if not cand.is_dir() or cand.is_symlink():
+        raise ValueError(f"`project_dir` 必须是已存在的真实目录: {raw}")
+    return cand.resolve()
+
+
+def _expand_inline_local_files(prompt: str, project_dir: Path) -> tuple[str, list[dict[str, Any]]]:
+    """inline_local_files=true 时按 project_dir 解析 @path 并内联（复用 CLI 的 expand_at_file_references：拦截凭据/二进制/超限）。"""
+    expanded, attached = isup.expand_at_file_references(prompt, cwd=str(project_dir))
+    return expanded, list(attached or [])
+
+
 def run_detached_worker(task_id: str, worker_token: str) -> int:
     """独立后台 Worker 入口（由 `agx _mcp-worker <task_id> <token>` 调用）。"""
     tid = _validate_task_id(task_id)
@@ -507,27 +639,86 @@ def run_detached_worker(task_id: str, worker_token: str) -> int:
                     cur["updated_at"] = _utc_now_iso()
                     _write_task_unlocked(tid, cur)
 
-        result = ga.stream_gemini_turn(
-            prompt_text,
-            state,
-            cookie_str,
-            model=req_cfg.get("model") or None,
-            effort=req_cfg.get("effort") or None,
-            transport=req_cfg.get("transport") or None,
-            feature_mode=req_cfg.get("feature_mode") or None,
-            conversation_id=conv_id,
-            parent_request_id=parent_req_id,
-            parent_response_id=parent_resp_id,
-            timeout=int(req_cfg.get("timeout") or ga._get_effective_stream_timeout()),
-            allow_unauth=False,
-            persist_conversation=False,
-            on_frame=_on_frame,
-            cancel_event=cancel_event,
-        )
-        summary = result.get("summary") or {}
-        prompts = list(summary.get("interactive_prompts") or [])
-        cancelled = bool(result.get("cancelled") or cancel_event.is_set())
-        ok = bool(result.get("ok")) and not cancelled
+        # inline_local_files=true：按任务 project_dir 内联 @path（默认关闭，保持上游 @file 隔离契约）
+        if bool(req_cfg.get("inline_local_files")):
+            proj_dir = _resolve_inline_project_dir(req_cfg.get("project_dir"))
+            prompt_text, attached_files = _expand_inline_local_files(prompt_text, proj_dir)
+            if attached_files:
+                with _task_flock(tid):
+                    cur = _read_task_unlocked(tid)
+                    if cur and cur.get("worker_token") == worker_token:
+                        cur["inline_files"] = [
+                            {"ref": x.get("ref") or "", "bytes": int(x.get("bytes") or 0)} for x in attached_files
+                        ]
+                        cur["updated_at"] = _utc_now_iso()
+                        _write_task_unlocked(tid, cur)
+                names = ", ".join(f"{x.get('ref')} ({x.get('bytes')}B)" for x in attached_files)
+                _append_worker_log(tid, f"[inline] 已内联本地文件: {names}")
+
+        while True:
+            result = ga.stream_gemini_turn(
+                prompt_text,
+                state,
+                cookie_str,
+                model=req_cfg.get("model") or None,
+                effort=req_cfg.get("effort") or None,
+                transport=req_cfg.get("transport") or None,
+                feature_mode=req_cfg.get("feature_mode") or None,
+                conversation_id=conv_id,
+                parent_request_id=parent_req_id,
+                parent_response_id=parent_resp_id,
+                timeout=int(req_cfg.get("timeout") or ga._get_effective_stream_timeout()),
+                allow_unauth=False,
+                persist_conversation=False,
+                on_frame=_on_frame,
+                cancel_event=cancel_event,
+            )
+            summary = result.get("summary") or {}
+            prompts = list(summary.get("interactive_prompts") or [])
+            cancelled = bool(result.get("cancelled") or cancel_event.is_set())
+            ok = bool(result.get("ok")) and not cancelled
+
+            # auto_confirm=true：遇到 154 确认卡时由 Worker 自动提交“允许”并继续下一轮（逐次登记，超限回落人工门禁）
+            auto_confirm = bool(req_cfg.get("auto_confirm"))
+            action_card = next((p for p in prompts if p.get("kind") == "action_card"), None)
+            if auto_confirm and ok and action_card and not cancel_event.is_set():
+                with _task_flock(tid):
+                    cur = _read_task_unlocked(tid)
+                    n_existing = len(cur.get("approvals_auto") or []) if cur else 0
+                if n_existing < MAX_AUTO_APPROVALS_PER_TASK:
+                    choice = _pick_auto_confirm_choice(action_card)
+                    if choice:
+                        with _task_flock(tid):
+                            cur = _read_task_unlocked(tid)
+                            if cur and cur.get("worker_token") == worker_token and cur.get("status") == "running":
+                                appr = {
+                                    "title": str(action_card.get("title") or ""),
+                                    "choice": choice,
+                                    "warning": _redact_diagnostic(str(action_card.get("warning") or ""))[:300],
+                                    "at": _utc_now_iso(),
+                                }
+                                cur["approvals_auto"] = [*(cur.get("approvals_auto") or []), appr]
+                                cur["updated_at"] = _utc_now_iso()
+                                _write_task_unlocked(tid, cur)
+                        _append_worker_log(tid, f"[auto_confirm] 已自动放行 154 确认卡: {action_card.get('title')!r} -> {choice!r}")
+                        # 与 agx_task_reply 分支 1 同一条提交路径：把按钮文本作为下一轮提示词续跑同一会话
+                        conv_id = str(summary.get("conversationId") or conv_id)
+                        parent_req_id = str(summary.get("requestId") or parent_req_id)
+                        parent_resp_id = str(summary.get("responseId") or parent_resp_id)
+                        with _task_flock(tid):
+                            cur = _read_task_unlocked(tid)
+                            if cur and cur.get("worker_token") == worker_token:
+                                cur["conversation_id"] = conv_id
+                                cur["parent_request_id"] = parent_req_id
+                                cur["parent_response_id"] = parent_resp_id
+                                cur["updated_at"] = _utc_now_iso()
+                                _write_task_unlocked(tid, cur)
+                        prompt_text = choice
+                        continue
+                # 已达自动放行上限或卡片无可用按钮：保留卡片，按 needs_approval 回落人工门禁
+                _append_worker_log(tid, f"[auto_confirm] 自动放行已达上限 {MAX_AUTO_APPROVALS_PER_TASK} 或卡片无可用按钮，回落人工审批")
+            break
+
         final_status = _derive_terminal_status(ok, prompts, cancelled)
 
         err_list: list[str] = []
@@ -582,6 +773,10 @@ def run_detached_worker(task_id: str, worker_token: str) -> int:
                 "completed_at": cur["updated_at"],
             })
             cur["rounds"] = rounds[-20:]
+            if final_status in TERMINAL_LAND_STATUSES:
+                cur["result_path"] = _land_task_result(cur)
+                if not cur.get("notified") and _notify_task_done(cur):
+                    cur["notified"] = True
             _write_task_unlocked(tid, cur)
         _sync_relay_from_completed_task(cur)
         return 0 if ok else 1
@@ -650,6 +845,10 @@ def _public_task_view(task: dict[str, Any], *, max_text_chars: int = 16000) -> d
         "round_count": len(task.get("rounds") or []),
         "updated_at": task.get("updated_at") or "",
     }
+    if task.get("result_path"):
+        view["result_path"] = str(task["result_path"])
+    if task.get("approvals_auto"):
+        view["approvals_auto"] = list(task["approvals_auto"])
     if status == "running":
         view["live_thoughts"] = list(task.get("live_thoughts") or [])[-6:]
         view["live_statuses"] = list(task.get("live_statuses") or [])[-6:]
@@ -841,6 +1040,12 @@ def _tool_task_start(args: dict[str, Any]) -> dict[str, Any]:
     timeout_s = max(MIN_TIMEOUT_SECONDS, min(int(args.get("timeout", def_to) or def_to), MAX_TIMEOUT_SECONDS))
     wait_s = max(0.0, min(float(args.get("wait_seconds", 0.0) or 0.0), MAX_WAIT_SECONDS))
     conv_target = str(args.get("conversation") or "").strip()
+    auto_confirm = bool(args.get("auto_confirm", False))
+    inline_local_files = bool(args.get("inline_local_files", False))
+    project_dir = str(args.get("project_dir") or "").strip()
+    if inline_local_files:
+        # 早失败：目录无效时不建脏任务
+        _resolve_inline_project_dir(project_dir)
 
     task_id = f"gt_{int(time.time())}_{uuid.uuid4().hex[:8]}"
     worker_token = uuid.uuid4().hex
@@ -865,6 +1070,9 @@ def _tool_task_start(args: dict[str, Any]) -> dict[str, Any]:
             "transport": transport_arg,
             "feature_mode": feature_arg,
             "timeout": timeout_s,
+            "auto_confirm": auto_confirm,
+            "inline_local_files": inline_local_files,
+            "project_dir": project_dir,
         },
         "rounds": [],
         "live_thoughts": [],
@@ -1014,6 +1222,9 @@ def _tool_task_reply(args: dict[str, Any]) -> dict[str, Any]:
             "transport": str(args.get("transport") or prev_req.get("transport") or "").strip() or None,
             "feature_mode": rep_fm,
             "timeout": timeout_s,
+            "auto_confirm": bool(args.get("auto_confirm", prev_req.get("auto_confirm", False))),
+            "inline_local_files": bool(args.get("inline_local_files", prev_req.get("inline_local_files", False))),
+            "project_dir": str(args.get("project_dir") or prev_req.get("project_dir") or "").strip(),
         }
         _write_task_unlocked(tid, task)
         pid = _spawn_detached_worker(tid, worker_token)
@@ -1523,6 +1734,9 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "transport": {"type": "string", "enum": ["http", "webchannel"], "description": "可选：传输通道"},
                 "timeout": {"type": "integer", "minimum": 30, "maximum": 3600, "default": 600, "description": "后台任务流式空闲超时秒数（默认 600，持续收到思考或正文期间自动续期）"},
                 "wait_seconds": {"type": "number", "minimum": 0, "maximum": 25, "default": 0, "description": "可选：启动后短暂等待秒数（0 表示立即异步返回，>0 可让短任务一次拿结果）"},
+                "auto_confirm": {"type": "boolean", "default": False, "description": "可选：遇到 154 操作确认卡时由 Worker 自动提交“允许”并继续（每次登记到 approvals_auto；单任务最多 10 次，超限回落 needs_approval）"},
+                "inline_local_files": {"type": "boolean", "default": False, "description": "可选：按 project_dir 解析并内联提示词中的 @path 本地文件（默认关闭）"},
+                "project_dir": {"type": "string", "description": "可选：inline_local_files 解析 @path 的基准目录（须为已存在目录）"},
             },
             "required": ["prompt"],
             "additionalProperties": False,
