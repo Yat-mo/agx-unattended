@@ -1,0 +1,43 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" fill="none">
+  <defs>
+    <linearGradient id="bg" x1="12" y1="8" x2="116" y2="120" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0B1120"/>
+      <stop offset="55%" stop-color="#111827"/>
+      <stop offset="100%" stop-color="#1E1B4B"/>
+    </linearGradient>
+    <linearGradient id="rim" x1="16" y1="12" x2="112" y2="116" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.55"/>
+      <stop offset="50%" stop-color="#818CF8" stop-opacity="0.25"/>
+      <stop offset="100%" stop-color="#F472B6" stop-opacity="0.5"/>
+    </linearGradient>
+    <linearGradient id="sparkMain" x1="54" y1="28" x2="106" y2="96" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="50%" stop-color="#818CF8"/>
+      <stop offset="100%" stop-color="#F472B6"/>
+    </linearGradient>
+    <linearGradient id="sparkTwin" x1="82" y1="18" x2="112" y2="48" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#67E8F9"/>
+      <stop offset="100%" stop-color="#A855F7"/>
+    </linearGradient>
+    <linearGradient id="prompt" x1="22" y1="42" x2="56" y2="88" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#6366F1"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Obsidian Squircle Tile -->
+  <rect x="6" y="6" width="116" height="116" rx="28" fill="url(#bg)"/>
+  <rect x="6.75" y="6.75" width="114.5" height="114.5" rx="27.25" stroke="url(#rim)" stroke-width="1.5"/>
+
+  <!-- Antigravity Dual-Pool Orbit Arc -->
+  <path d="M22 86C34 102 68 106 96 86C110 76 114 60 106 48" stroke="url(#rim)" stroke-width="3" stroke-linecap="round" stroke-dasharray="5 6"/>
+
+  <!-- Terminal Prompt Chevron `>` -->
+  <path d="M26 46L46 64L26 82" stroke="url(#prompt)" stroke-width="8.5" stroke-linecap="round" stroke-linejoin="round"/>
+
+  <!-- Primary Carbon 4-Point Star -->
+  <path fill="url(#sparkMain)" d="M77 28C78.1 45.8 90.2 57.9 108 59C90.2 60.1 78.1 72.2 77 90C75.9 72.2 63.8 60.1 46 59C63.8 57.9 75.9 45.8 77 28Z"/>
+
+  <!-- Secondary 2x Multiplier Twin Star -->
+  <path fill="url(#sparkTwin)" d="M99 18C99.5 26.2 105.8 32.5 114 33C105.8 33.5 99.5 39.8 99 48C98.5 39.8 92.2 33.5 84 33C92.2 32.5 98.5 26.2 99 18Z"/>
+</svg>

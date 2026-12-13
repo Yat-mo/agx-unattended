@@ -1,0 +1,13 @@
+方式一：直接粘贴浏览器 Request Headers 中的 Cookie 值
+__Secure-1PSID=替换为你的值; __Secure-3PSID=替换为你的值; __Secure-1PSIDTS=替换为你的值; __Secure-1PSIDCC=替换为你的值; __Secure-1PAPISID=替换为你的值; __Secure-3PAPISID=替换为你的值
+
+方式二：直接粘贴 Chrome / Safari Network 面板 "Copy as cURL" 的整段命令（脚本会自动提取 cookie）
+curl 'https://gemini.google.com/agent' \
+  -H 'cookie: __Secure-1PSID=替换为你的值; __Secure-1PAPISID=替换为你的值; __Secure-3PAPISID=替换为你的值' \
+  -H 'user-agent: Mozilla/5.0'
+
+方式三：Netscape cookies.txt 导出格式（Tab 分隔至少 7 列，自动保留 google.com 域及 #HttpOnly_ 行）
+# Netscape HTTP Cookie File
+#HttpOnly_.google.com	TRUE	/	TRUE	1799999999	__Secure-1PSID	替换为你的值
+.google.com	TRUE	/	TRUE	1799999999	__Secure-1PAPISID	替换为你的值
+.google.com	TRUE	/	TRUE	1799999999	__Secure-3PAPISID	替换为你的值

@@ -1,0 +1,7718 @@
+#!/usr/bin/env python3
+"""基于 BG3 GraphQL 纯 JSON 与 WebChannel 协议的 agx 命令行工具。
+
+依赖要求：仅使用 Python 3 标准库与系统 `curl` 命令。
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import codecs
+import fcntl
+import hashlib
+import json
+import os
+import random
+import re
+import selectors
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unicodedata
+import urllib.parse
+import uuid
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any, Callable, Iterator
+
+def get_self_entrypoint_path() -> Path:
+    """获取当前程序的可执行入口路径（兼容源码文件直接运行与 zipapp 单文件二进制归档运行）。"""
+    loader_archive = getattr(globals().get("__loader__"), "archive", None)
+    if loader_archive:
+        return Path(str(loader_archive)).resolve()
+    p = Path(__file__).resolve()
+    for anc in (p, *p.parents):
+        if anc.is_file():
+            return anc
+    return p
+
+
+def _is_bundled_archive() -> bool:
+    if getattr(globals().get("__loader__"), "archive", None):
+        return True
+    return not Path(__file__).resolve().is_file()
+
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if not _is_bundled_archive() and str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+
+def _resolve_base_dir() -> Path:
+    env_home = os.environ.get("AGX_HOME", "").strip()
+    if env_home:
+        d = Path(env_home).expanduser().resolve()
+    elif not _is_bundled_archive() and (
+        (SCRIPT_DIR / "cookie.txt").exists() or (SCRIPT_DIR / "session_state.json").exists()
+    ):
+        d = SCRIPT_DIR
+    else:
+        xdg_cfg = os.environ.get("XDG_CONFIG_HOME", "").strip()
+        cfg_root = Path(xdg_cfg).expanduser().resolve() if xdg_cfg else (Path.home() / ".config")
+        d = cfg_root / "agx"
+    try:
+        d.mkdir(parents=True, exist_ok=True)
+        os.chmod(d, 0o700)
+    except OSError:
+        pass
+    return d
+
+
+def _detect_local_timezone() -> str:
+    tz_env = os.environ.get("TZ", "").strip().lstrip(":")
+    if tz_env and "/" in tz_env and not tz_env.startswith("/"):
+        return tz_env
+    try:
+        real_lt = os.path.realpath("/etc/localtime")
+        if "zoneinfo/" in real_lt:
+            cand = real_lt.split("zoneinfo/", 1)[1].strip("/")
+            if cand and "/" in cand:
+                return cand
+    except OSError:
+        pass
+    return "UTC"
+
+
+BASE_DIR = _resolve_base_dir()
+COOKIE_FILE = BASE_DIR / "cookie.txt"
+STATE_FILE = BASE_DIR / "session_state.json"
+STATE_LOCK_FILE = BASE_DIR / ".session_state.lock"
+ENV_FILE = BASE_DIR / "session.env"
+REPL_HISTORY_FILE = BASE_DIR / ".repl_history"
+_STATE_LOCK = threading.RLock()
+_STATE_FLOCK_DEPTH = 0
+_XSRF_LOCK = threading.RLock()
+
+
+@contextmanager
+def _state_flock() -> Iterator[None]:
+    """可重入的进程内线程锁 + 跨进程 flock 排他文件锁，保护 session_state.json 并发读写。"""
+    global _STATE_FLOCK_DEPTH
+    with _STATE_LOCK:
+        fd: int | None = None
+        if _STATE_FLOCK_DEPTH == 0:
+            STATE_LOCK_FILE.parent.mkdir(parents=True, exist_ok=True)
+            fd = os.open(str(STATE_LOCK_FILE), os.O_CREAT | os.O_RDWR, 0o600)
+            try:
+                os.chmod(STATE_LOCK_FILE, 0o600)
+            except OSError:
+                pass
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        _STATE_FLOCK_DEPTH += 1
+        try:
+            yield
+        finally:
+            _STATE_FLOCK_DEPTH -= 1
+            if _STATE_FLOCK_DEPTH == 0 and fd is not None:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                finally:
+                    os.close(fd)
+
+USER_AGENT = (
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
+)
+ORIGIN = "https://gemini.google.com"
+DEFAULT_RPC_PREFIX = "/_/BardChatUi"
+
+DEFAULT_BL = "boq_gemini-web-uiserver_20261120.16_p0"
+DEFAULT_API_KEY = ""
+DEFAULT_PA_HOST = "https://geminiweb-pa.clients6.google.com"
+DEFAULT_TIMEZONE = _detect_local_timezone()
+GQL_SUB_SIGNATURE = "2//jkyLeqbh5nmFyM/1TSaWdaQv9jYNtCq858xN60Xi+M="
+GQL_OPERATION_NAME = "graphqlSubscriptionChatTransportSubscription"
+
+CLIENT_CAPABILITIES_IDS = [4, 33, 22, 6, 16, 19, 20, 38]
+
+
+def _load_user_cfg() -> dict[str, Any]:
+    try:
+        import user_config as _uc
+
+        return _uc.load_effective_config(include_env=True)
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def _get_effective_user_agent() -> str:
+    cfg = _load_user_cfg()
+    ua = str(((cfg.get("network") or {}).get("user_agent")) or "").strip()
+    if ua and ua.lower() != "auto":
+        return ua
+    try:
+        import user_config as _uc
+
+        return _uc.default_platform_user_agent()
+    except Exception:  # noqa: BLE001
+        return USER_AGENT
+
+
+def _get_configured_proxy() -> str:
+    cfg = _load_user_cfg()
+    return str(((cfg.get("network") or {}).get("proxy")) or "").strip()
+
+
+def _get_effective_locale(state: dict[str, Any] | None = None) -> str:
+    cfg = _load_user_cfg()
+    loc = str(((cfg.get("network") or {}).get("locale")) or "").strip()
+    if loc and loc.lower() != "auto":
+        return loc
+    if isinstance(state, dict):
+        acct_loc = str(state.get("account_locale") or "").strip()
+        if acct_loc and re.fullmatch(r"[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*", acct_loc):
+            return acct_loc
+    return "en-US"
+
+
+def _get_effective_timezone() -> str:
+    cfg = _load_user_cfg()
+    tz = str(((cfg.get("network") or {}).get("timezone")) or "").strip()
+    if tz and tz.lower() != "auto":
+        return tz
+    return DEFAULT_TIMEZONE
+
+
+def _get_effective_gql_signature(state: dict[str, Any] | None = None) -> str:
+    env_sig = os.environ.get("AGX_GQL_SIGNATURE", "").strip()
+    if env_sig:
+        return env_sig
+    cfg = _load_user_cfg()
+    try:
+        import user_config as _uc
+
+        raw_disk = _uc.load_raw_disk_config()
+        disk_sig = str(((raw_disk.get("protocol") or {}).get("gql_sub_signature")) or "").strip()
+        if disk_sig:
+            return disk_sig
+    except Exception:  # noqa: BLE001
+        pass
+    if isinstance(state, dict):
+        synced_sig = str(state.get("gql_sub_signature") or "").strip()
+        if synced_sig:
+            return synced_sig
+    return str(((cfg.get("protocol") or {}).get("gql_sub_signature")) or GQL_SUB_SIGNATURE)
+
+
+def _get_effective_gql_operation() -> str:
+    cfg = _load_user_cfg()
+    return str(((cfg.get("protocol") or {}).get("gql_operation_name")) or GQL_OPERATION_NAME)
+
+
+def _get_effective_capabilities_ids() -> list[int]:
+    cfg = _load_user_cfg()
+    ids = (cfg.get("protocol") or {}).get("client_capabilities_ids")
+    if isinstance(ids, list) and ids and all(isinstance(x, int) for x in ids):
+        return list(ids)
+    return list(CLIENT_CAPABILITIES_IDS)
+
+
+def _get_effective_default_bl() -> str:
+    cfg = _load_user_cfg()
+    return str(((cfg.get("protocol") or {}).get("default_bl")) or DEFAULT_BL)
+
+
+def _get_effective_connect_timeout() -> int:
+    cfg = _load_user_cfg()
+    val = ((cfg.get("network") or {}).get("connect_timeout"))
+    if isinstance(val, int) and val >= 1:
+        return val
+    return STREAM_CONNECT_TIMEOUT
+
+
+def _get_effective_stream_timeout() -> int:
+    cfg = _load_user_cfg()
+    val = ((cfg.get("network") or {}).get("stream_timeout"))
+    if isinstance(val, int) and val >= 1:
+        return val
+    return DEFAULT_STREAM_TIMEOUT
+
+
+def _get_effective_pa_host(state: dict[str, Any] | None = None) -> str:
+    cfg = _load_user_cfg()
+    override = str(((cfg.get("network") or {}).get("pa_host")) or "").strip().rstrip("/")
+    if override:
+        return override
+    if isinstance(state, dict):
+        st_pa = str(state.get("pa_host") or "").strip().rstrip("/")
+        if st_pa:
+            return st_pa
+    return DEFAULT_PA_HOST
+
+CORE_LOGIN_COOKIES = (
+    "__Secure-1PSID",
+    "__Secure-3PSID",
+    "__Secure-1PSIDTS",
+    "__Secure-1PSIDCC",
+)
+
+GOOGLE_SESSION_COOKIE_KEYS = (
+    "__Secure-1PSID",
+    "__Secure-3PSID",
+    "__Secure-1PSIDTS",
+    "__Secure-3PSIDTS",
+    "__Secure-1PSIDCC",
+    "__Secure-3PSIDCC",
+    "SAPISID",
+    "__Secure-1PAPISID",
+    "__Secure-3PAPISID",
+    "SID",
+    "HSID",
+    "SSID",
+    "APISID",
+    "OSID",
+    "__Secure-OSID",
+)
+
+# 对齐 bg3_mountIsland.js so()
+TERMINAL_PHASES = frozenset({
+    "COMPLETED",
+    "FAILED",
+    "STOPPED",
+    "HANDED_OFF",
+    "REQUIRES_CLIENT_ACTION",
+})
+
+FLAG_LABELS = {
+    "45771354": "Bidi WebChannel 总开关 (enableBidiStreamingForChat)",
+    "45863277": "Bidi 放行 mode 42/43",
+    "45829880": "默认 Agent featureMode",
+    "45833684": "多轮会话走 field 72 (ZCb)",
+    "45859526": "Bidi 连接预热 (Ame)",
+    "45841767": "非 Oxygen 270s 自动续传 (QK)",
+    "45874530": "Oxygen 后端路由 (KGb)",
+    "45894192": "Oxygen Steering 复用 (BGb)",
+    "45806759": "SSE 流开关 (Lme)",
+    "45428920": "BotGuard 签名开关 (qOb)",
+    "45842498": "MCP 工具能力位",
+}
+
+FEATURE_MODE_MAP = {
+    "remy": "FEATURE_MODE_REMY",
+    "janus": "FEATURE_MODE_JANUS_REMY",
+    "vesper": "FEATURE_MODE_VESPER",
+    "chat": "",
+}
+
+# 对齐 HvRw6c.js / vLefie.js lIb()
+MODE_CATEGORY_SPECS: dict[str, tuple[str, int]] = {
+    "auto": ("MODE_CATEGORY_AUTO", 4),
+    "fast": ("MODE_CATEGORY_FAST", 1),
+    "fast-dynamic": ("MODE_CATEGORY_FAST_DYNAMIC_THINKING", 5),
+    "thinking": ("MODE_CATEGORY_THINKING", 2),
+    "pro": ("MODE_CATEGORY_PRO", 3),
+    "flash-lite": ("MODE_CATEGORY_FLASH_LITE", 6),
+    "flash-plus": ("MODE_CATEGORY_FLASH_PLUS", 7),
+    "ultra": ("MODE_CATEGORY_ULTRA", 8),
+}
+MODE_CATEGORY_ENUM_TO_INT: dict[str, int] = {
+    "MODE_CATEGORY_UNSPECIFIED": 0,
+    **{enum_name: proto_num for enum_name, proto_num in MODE_CATEGORY_SPECS.values()},
+}
+MODE_CATEGORY_INT_TO_ENUM: dict[int, str] = {
+    proto_num: enum_name for enum_name, proto_num in MODE_CATEGORY_ENUM_TO_INT.items()
+}
+XSRF_ERROR_TYPE_URL = "type.googleapis.com/fava.request.XsrfData"
+
+# 对齐 HvRw6c.js / vLefie.js mIb()
+EFFORT_SPECS: dict[str, tuple[str, int]] = {
+    "auto": ("THINKING_LEVEL_UNSPECIFIED", 0),
+    "unspecified": ("THINKING_LEVEL_UNSPECIFIED", 0),
+    "low": ("THINKING_LEVEL_STANDARD", 1),
+    "standard": ("THINKING_LEVEL_STANDARD", 1),
+    "medium": ("THINKING_LEVEL_MEDIUM", 4),
+    "high": ("THINKING_LEVEL_EXTENDED", 2),
+    "extended": ("THINKING_LEVEL_EXTENDED", 2),
+    "max": ("THINKING_LEVEL_DEEP_THINK", 3),
+    "xhigh": ("THINKING_LEVEL_DEEP_THINK", 3),
+    "deep": ("THINKING_LEVEL_DEEP_THINK", 3),
+    "deep-think": ("THINKING_LEVEL_DEEP_THINK", 3),
+}
+EFFORT_ENUM_TO_INT: dict[str, int] = {
+    enum_name: proto_num for enum_name, proto_num in EFFORT_SPECS.values()
+}
+
+BUILTIN_DEFAULTS: dict[str, str] = {
+    "model": "auto-best",
+    "mode_id": "",
+    "effort": "auto-best",
+    "mode": "http",
+    "feature_mode": "auto",
+    "routing_variant_id": "",
+}
+
+
+class AnsiPalette:
+    """无第三方依赖的终端 ANSI 语义配色器，支持 auto/always/never 与 NO_COLOR。"""
+
+    def __init__(self, mode: str = "auto") -> None:
+        no_color = bool(os.environ.get("NO_COLOR", "")) or os.environ.get("TERM") == "dumb"
+        if mode == "never":
+            self.enabled = False
+        elif mode == "always":
+            self.enabled = True
+        else:
+            self.enabled = (not no_color) and sys.stdout.isatty()
+
+    def _wrap(self, code: str, text: str) -> str:
+        if not self.enabled or not text:
+            return text
+        return f"\033[{code}m{text}\033[0m"
+
+    def header(self, text: str) -> str:
+        return self._wrap("1;36", text)
+
+    def model(self, text: str) -> str:
+        return self._wrap("1;96", text)
+
+    def meta(self, text: str) -> str:
+        return self._wrap("2", text)
+
+    def status(self, text: str) -> str:
+        return self._wrap("33", text)
+
+    def thought(self, text: str) -> str:
+        return self._wrap("2;3;35", text)
+
+    def heading(self, text: str) -> str:
+        return self._wrap("1;34", text)
+
+    def bold(self, text: str) -> str:
+        return self._wrap("1", text)
+
+    def code(self, text: str) -> str:
+        return self._wrap("36", text)
+
+    def quote(self, text: str) -> str:
+        return self._wrap("2;37", text)
+
+    def ok(self, text: str) -> str:
+        return self._wrap("32", text)
+
+    def warn(self, text: str) -> str:
+        return self._wrap("33", text)
+
+    def error(self, text: str) -> str:
+        return self._wrap("1;31", text)
+
+    def accent(self, text: str) -> str:
+        return self._wrap("1;38;5;209", text)
+
+    def thought_header(self, text: str) -> str:
+        return self._wrap("3;35", text)
+
+    def rail(self, text: str) -> str:
+        return self._wrap("2;35", text)
+
+    def rule(self, text: str) -> str:
+        return self._wrap("2;90", text)
+
+
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+
+
+def _strip_ansi(text: str) -> str:
+    """移除字符串中的 ANSI 转义控制序列。"""
+    return _ANSI_ESCAPE_RE.sub("", text)
+
+
+def _display_width(text: str) -> int:
+    """计算终端可见宽度（考虑 CJK 宽字符与组合符，忽略 ANSI 控制序列）。"""
+    width = 0
+    for ch in _strip_ansi(text):
+        if unicodedata.combining(ch):
+            continue
+        width += 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+    return width
+
+
+def get_palette(args: argparse.Namespace | None = None) -> AnsiPalette:
+    """从命令行参数构建配色实例。"""
+    mode = getattr(args, "color", "auto") if args is not None else "auto"
+    return AnsiPalette(mode or "auto")
+
+
+def is_explicit_markdown_request(prompt: str) -> bool:
+    """判断用户是否明确要求返回 Markdown 源码或文档格式。"""
+    return bool(
+        re.search(
+            r"(?i)\b(?:markdown|readme\.md|changelog\.md|\.md)\b|用\s*md\b|md\s*格式|markdown\s*格式",
+            prompt or "",
+        )
+    )
+
+
+def is_genuine_markdown_document(text: str) -> bool:
+    """判断模型回复本身是否确属结构化 Markdown 文档，而非普通带加粗/列表的聊天回答。"""
+    if not text:
+        return False
+    if re.search(r"(?im)^[ \t]*```(?:markdown|md)\b", text):
+        return True
+    if re.match(r"\A---\r?\n[\s\S]+?\r?\n---\r?\n", text):
+        return True
+    if re.search(r"(?m)^\s*\|?(?:\s*:?-{3,}:?\s*\|)+(?:\s*:?-{3,}:?\s*)?$", text):
+        return True
+    heading_count = len(re.findall(r"(?m)^#{1,6}\s+\S", text))
+    if heading_count >= 2 and (
+        re.search(r"\[[^\]]+\]\(https?://[^)]+\)", text)
+        or re.search(r"(?m)^[ \t]*```", text)
+    ):
+        return True
+    return False
+
+
+def should_preserve_markdown(markdown_mode: str, prompt: str, text: str) -> bool:
+    """综合 --markdown 模式、用户提示与内容特征决定是否保留原始 Markdown 符号。"""
+    if markdown_mode == "raw":
+        return True
+    if markdown_mode == "plain":
+        return False
+    return is_explicit_markdown_request(prompt) or is_genuine_markdown_document(text)
+
+
+def _format_plain_segment(segment: str, palette: AnsiPalette) -> str:
+    """清洗非代码行内文本的 Markdown 符号，并转为终端加粗与清晰链接。"""
+    out = re.sub(r"\[([^\]\n]+)\]\((https?://[^)\s]+)\)", r"\1 (\2)", segment)
+    out = re.sub(r"\*\*([^*\n]+?)\*\*", lambda m: palette.bold(m.group(1)), out)
+    out = re.sub(r"__([^_\n]+?)__", lambda m: palette.bold(m.group(1)), out)
+    out = re.sub(
+        r"(?<![A-Za-z0-9\\*])\*([^\s*][^*\n]*?[^\s*]|[^\s*])\*(?![A-Za-z0-9*])",
+        r"\1",
+        out,
+    )
+    return out
+
+
+def render_inline_clean(text: str, palette: AnsiPalette) -> str:
+    """保护行内代码不被误拆，剥离反引号与加粗/链接标记并着色。"""
+    if "`" not in text:
+        return _format_plain_segment(text, palette)
+
+    parts: list[str] = []
+    pos = 0
+    for m in re.finditer(r"`([^`\n]+)`", text):
+        if m.start() > pos:
+            parts.append(_format_plain_segment(text[pos : m.start()], palette))
+        parts.append(palette.code(m.group(1)))
+        pos = m.end()
+    if pos < len(text):
+        parts.append(_format_plain_segment(text[pos:], palette))
+    return "".join(parts)
+
+
+def render_clean_line(
+    line: str,
+    palette: AnsiPalette,
+    in_code_block: bool,
+) -> tuple[str | None, bool]:
+    """将单行普通 Markdown 回复清洗为干净彩色终端文本并追踪围栏代码块状态。"""
+    fence = re.match(r"^\s*```(.*)$", line)
+    if fence:
+        if not in_code_block:
+            lang = fence.group(1).strip()
+            return (palette.meta(f"  [{lang}]") if lang else None), True
+        return None, False
+
+    if in_code_block:
+        return ("  " + palette.code(line)), True
+
+    heading = re.match(r"^\s*#{1,6}\s+(.+?)\s*#*$", line)
+    if heading:
+        clean_title = render_inline_clean(heading.group(1), AnsiPalette("never"))
+        return palette.heading(clean_title), False
+
+    if re.match(r"^\s*(?:[-*_]\s*){3,}$", line):
+        return palette.meta("────────"), False
+
+    quote = re.match(r"^\s*>\s?(.*)$", line)
+    if quote:
+        clean_quote = render_inline_clean(quote.group(1), AnsiPalette("never"))
+        return palette.quote("│ " + clean_quote), False
+
+    bullet = re.match(r"^(\s*)[*-]\s+(.+)$", line)
+    if bullet:
+        return f"{bullet.group(1)}• {render_inline_clean(bullet.group(2), palette)}", False
+
+    return render_inline_clean(line, palette), False
+
+
+def extract_code_blocks(text: str) -> list[dict[str, str]]:
+    """提取 Markdown 回复中的所有围栏代码块，供 /copy <编号|code> 精准复制纯代码。"""
+    if not text:
+        return []
+    blocks: list[dict[str, str]] = []
+    raw_lines = text.splitlines()
+    i = 0
+    n = len(raw_lines)
+    while i < n:
+        fence = re.match(r"^\s*```(.*)$", raw_lines[i])
+        if fence:
+            lang = fence.group(1).strip().split()[0] if fence.group(1).strip() else ""
+            buf: list[str] = []
+            i += 1
+            while i < n:
+                if re.match(r"^\s*```\s*$", raw_lines[i]):
+                    i += 1
+                    break
+                buf.append(raw_lines[i])
+                i += 1
+            blocks.append({"lang": lang, "code": "\n".join(buf)})
+            continue
+        i += 1
+    return blocks
+
+
+def _highlight_code_block_ansi(
+    code_lines: list[str],
+    lang: str,
+    palette: AnsiPalette,
+    block_index: int | None = None,
+) -> list[str]:
+    """将代码块渲染为无左右边框、可直接干净拖选复制的 Pygments ANSI 语法高亮代码段。"""
+    label = (lang or "code").strip()
+    idx_tag = f"#{block_index} " if block_index is not None else ""
+    bar_w = 56
+    head_dashes = max(4, bar_w - len(idx_tag) - len(label) - 5)
+    out: list[str] = [palette.meta(f"  ─── {idx_tag}{label} " + "─" * head_dashes)]
+
+    colored_lines = list(code_lines)
+    if palette.enabled and code_lines:
+        try:
+            from pygments import highlight as _pyg_hl
+            from pygments.formatters import Terminal256Formatter
+            from pygments.lexers import get_lexer_by_name
+
+            aliases = {"sh": "bash", "zsh": "bash", "shell": "bash", "py": "python", "js": "javascript", "ts": "typescript", "yml": "yaml", "caddyfile": "nginx"}
+            norm = aliases.get(label.lower(), label.lower()) if lang else "text"
+            lex = get_lexer_by_name(norm, stripnl=False, ensurenl=False)
+            rendered = _pyg_hl("\n".join(code_lines), lex, Terminal256Formatter(style="monokai"))
+            colored_lines = rendered.splitlines()
+            while len(colored_lines) < len(code_lines):
+                colored_lines.append("")
+        except Exception:  # noqa: BLE001
+            colored_lines = [palette.code(ln) for ln in code_lines]
+
+    for ln in colored_lines:
+        out.append("  " + ln)
+    out.append(palette.meta("  " + "─" * bar_w))
+    return out
+
+
+def render_clean_text(text: str, palette: AnsiPalette) -> str:
+    """将完整多行回复渲染为带代码块语法高亮的干净终端排版文本。"""
+    if not text:
+        return ""
+    lines_out: list[str] = []
+    raw_lines = text.splitlines()
+    i = 0
+    n = len(raw_lines)
+    block_seq = 0
+    while i < n:
+        raw_line = raw_lines[i]
+        fence = re.match(r"^\s*```(.*)$", raw_line)
+        if fence:
+            block_seq += 1
+            lang = fence.group(1).strip().split()[0] if fence.group(1).strip() else ""
+            code_buf: list[str] = []
+            i += 1
+            while i < n:
+                if re.match(r"^\s*```\s*$", raw_lines[i]):
+                    i += 1
+                    break
+                code_buf.append(raw_lines[i])
+                i += 1
+            lines_out.extend(_highlight_code_block_ansi(code_buf, lang, palette, block_index=block_seq))
+            continue
+        rendered, _ = render_clean_line(raw_line, palette, False)
+        if rendered is not None:
+            lines_out.append(rendered)
+        i += 1
+    return "\n".join(lines_out)
+
+
+def _get_origin() -> str:
+    """返回上游 Gemini Web Origin（默认 https://gemini.google.com，可通过 AGX_ORIGIN 或 config.json network.origin 覆盖）。"""
+    override = os.environ.get("AGX_ORIGIN", "").strip().rstrip("/")
+    if override:
+        return override
+    cfg = _load_user_cfg()
+    cfg_origin = str(((cfg.get("network") or {}).get("origin")) or "").strip().rstrip("/")
+    return cfg_origin or ORIGIN
+
+
+def build_agent_page_url(authuser: str = "0", page_path: str = "/agent") -> str:
+    """构造对应账号槽位的 /agent 或 /app 页面 URL。"""
+    base = _get_origin()
+    clean_path = "/" + str(page_path or "/agent").strip().lstrip("/")
+    if clean_path not in ("/agent", "/app"):
+        clean_path = "/agent"
+    au = str(authuser or "0").strip()
+    if au and au != "0" and au.isdigit():
+        return f"{base}/u/{au}{clean_path}"
+    return f"{base}{clean_path}"
+
+
+def normalize_rpc_prefix(raw_prefix: str) -> str:
+    """规范化 WIZ RPC 路径前缀（如 /_/BardChatUi 或 /u/1/_/BardChatUi）。"""
+    cleaned = (raw_prefix or "").strip().rstrip("/")
+    if not cleaned or not cleaned.startswith("/") or "/_/BardChatUi" not in cleaned:
+        return DEFAULT_RPC_PREFIX
+    idx = cleaned.index("/_/BardChatUi")
+    return f"{cleaned[:idx]}/_/BardChatUi"
+
+
+def build_rpc_endpoints(rpc_prefix: str = DEFAULT_RPC_PREFIX) -> dict[str, str]:
+    """根据账号路径前缀构造 GraphQL 与 batchexecute 接口 URL。"""
+    base = _get_origin()
+    prefix = normalize_rpc_prefix(rpc_prefix)
+    return {
+        "xsrf_url": f"{base}{prefix}/graphql/xsrfToken",
+        "gql_sub_url": f"{base}{prefix}/graphql/schemas/GEMINI_WEB_GRAPHQL/executeSubscription",
+        "batchexecute_url": f"{base}{prefix}/data/batchexecute",
+    }
+
+
+def write_secret_file(path: Path, content: str) -> None:
+    """以 0600 权限原子安全写入包含会话凭证的文件（并发安全）。"""
+    with _STATE_LOCK:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_name = f".{path.name}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}.tmp"
+        tmp_path = path.parent / tmp_name
+        try:
+            fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(content)
+            os.chmod(tmp_path, 0o600)
+            os.replace(tmp_path, path)
+            os.chmod(path, 0o600)
+        finally:
+            if tmp_path.exists():
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
+
+
+def mask_secret(value: str, show_secrets: bool = False) -> str:
+    """默认对凭证和账号标识脱敏，避免终端直接泄露。"""
+    if not value:
+        return "(空)"
+    if show_secrets:
+        return value
+    if len(value) <= 10:
+        return f"{value[:2]}***{value[-2:]}" if len(value) > 4 else "***"
+    return f"{value[:6]}...{value[-4:]}"
+
+
+def normalize_cookie_pairs(cookie_str: str) -> str:
+    """规范化 Cookie 键值对顺序并去重（仅保留合法 Cookie 键名）。"""
+    pairs: dict[str, str] = {}
+    for part in cookie_str.split(";"):
+        chunk = part.strip()
+        if not chunk or "=" not in chunk:
+            continue
+        key, _, val = chunk.partition("=")
+        k = key.strip()
+        # 过滤明显的 CLI 选项（如 --model=pro）和空白/非法键名
+        if not k or k.startswith("--"):
+            continue
+        if re.fullmatch(r"[A-Za-z0-9_.-]+", k):
+            pairs[k] = val.strip()
+    return "; ".join(f"{k}={v}" for k, v in pairs.items())
+
+
+def _decode_ansi_c_token(match: re.Match[str]) -> str:
+    """将 bash $'...' 令牌转换为标准 POSIX shlex 可解析的引号字符串。"""
+    body = match.group(1)
+
+    def _replace(m: re.Match[str]) -> str:
+        esc = m.group(1)
+        simple = {
+            "\\": "\\",
+            "'": "'",
+            '"': '"',
+            "a": "\a",
+            "b": "\b",
+            "f": "\f",
+            "n": "\n",
+            "r": "\r",
+            "t": "\t",
+            "v": "\v",
+        }
+        if esc in simple:
+            return simple[esc]
+        if esc.startswith(("x", "u", "U")):
+            try:
+                return chr(int(esc[1:], 16))
+            except ValueError:
+                return esc
+        return esc
+
+    decoded = re.sub(
+        r"\\([\\'\"abfnrtv]|x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8})",
+        _replace,
+        body,
+    )
+    return shlex.quote(decoded)
+
+
+def _normalize_cmd_curl(text: str) -> str:
+    """将 Windows Chrome Copy as cURL (cmd) 的 ^ 续行与 ^" 转义还原为标准 POSIX 形式。"""
+    joined = re.sub(r"\^\r?\n\s*", " ", text)
+    if '^"' not in joined:
+        return joined
+
+    out: list[str] = []
+    i = 0
+    n = len(joined)
+    in_quote = False
+    while i < n:
+        if joined[i : i + 2] == '^"':
+            out.append('"')
+            in_quote = not in_quote
+            i += 2
+            continue
+        if joined[i] == "^" and i + 1 < n:
+            nxt = joined[i + 1]
+            if nxt in '^%&|<>!;()= ':
+                out.append(nxt)
+                i += 2
+                continue
+        if in_quote and joined[i] == '"':
+            out.append('\\"')
+            i += 1
+            continue
+        out.append(joined[i])
+        i += 1
+    return "".join(out)
+
+
+def _domain_match_rank(domain: str) -> int:
+    """按 RFC 6265 精确判定域名是否适用于 gemini.google.com 并返回优先级。
+
+    返回值：
+    - 2: gemini.google.com / .gemini.google.com（最高优先，避免被 .google.com 覆盖）
+    - 1: google.com / .google.com（父域通配）
+    - 0: 其他子域或无关域（如 accounts.google.com / mail.google.com，拒绝以防污染 OSID 等主域 Cookie）
+    """
+    d = (domain or "").strip().lower().lstrip(".")
+    if not d:
+        return 1
+    if d == "gemini.google.com":
+        return 2
+    if d == "google.com":
+        return 1
+    return 0
+
+
+def _merge_ranked_cookie_pairs(ranked_pairs: list[tuple[int, str]]) -> str:
+    """按域名优先级从低到高合并 Cookie，确保 gemini.google.com 专属 Cookie 优先于 .google.com。"""
+    ordered = [pair for _, pair in sorted(ranked_pairs, key=lambda x: x[0])]
+    return normalize_cookie_pairs("; ".join(ordered))
+
+
+def _curl_segment_priority(segment: str) -> int:
+    """判定单条 curl 命令的目标域名优先级（供 Copy all as cURL 避免被非 Gemini 请求覆盖）。"""
+    urls = re.findall(r"https?://([A-Za-z0-9.-]+)", segment, re.I)
+    best = 0
+    for host in urls:
+        h = host.lower()
+        if h == "gemini.google.com":
+            return 3
+        if h == "geminiweb-pa.clients6.google.com" or h.endswith(".gemini.google.com"):
+            best = max(best, 2)
+        elif h == "google.com" or h.endswith(".google.com"):
+            best = max(best, 1)
+    return best
+
+
+def _extract_single_curl_cookie(sanitized: str) -> str:
+    """从规范化后的单段（或整段）cURL 文本中提取 Cookie。"""
+    extracted_parts: list[str] = []
+    try:
+        tokens = shlex.split(sanitized)
+    except ValueError:
+        tokens = []
+
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok in ("-b", "--cookie") and i + 1 < len(tokens):
+            if "=" in tokens[i + 1]:
+                extracted_parts.append(tokens[i + 1])
+            i += 2
+            continue
+        if tok.startswith("-b") and len(tok) > 2:
+            if "=" in tok[2:]:
+                extracted_parts.append(tok[2:])
+        elif tok.startswith("--cookie="):
+            val = tok.split("=", 1)[1]
+            if "=" in val:
+                extracted_parts.append(val)
+        elif tok in ("-H", "--header") and i + 1 < len(tokens):
+            hdr = tokens[i + 1]
+            if hdr.lower().startswith("cookie:"):
+                extracted_parts.append(hdr.split(":", 1)[1].strip())
+            i += 2
+            continue
+        elif tok.startswith("-H") and len(tok) > 2:
+            hdr = tok[2:]
+            if hdr.lower().startswith("cookie:"):
+                extracted_parts.append(hdr.split(":", 1)[1].strip())
+        elif tok.startswith("--header="):
+            hdr = tok.split("=", 1)[1]
+            if hdr.lower().startswith("cookie:"):
+                extracted_parts.append(hdr.split(":", 1)[1].strip())
+        i += 1
+
+    if extracted_parts:
+        return normalize_cookie_pairs("; ".join(extracted_parts))
+
+    # 回退正则：同时兼容 '\'' 与 shlex.quote 产生的 '"'"' 单引号转义
+    sq_body = r"""((?:[^']|'\\''|'"'"')*)"""
+    dq_body = r"""((?:\\.|[^"\\])*)"""
+    regex_parts: list[str] = []
+    patterns = (
+        rf"""(?:-H|--header)(?:\s*=\s*|\s*)'cookie:\s*{sq_body}'""",
+        rf"""(?:-H|--header)(?:\s*=\s*|\s*)"cookie:\s*{dq_body}" """,
+        rf"""(?:-b|--cookie)(?:\s*=\s*|\s*)'{sq_body}'""",
+        rf"""(?:-b|--cookie)(?:\s*=\s*|\s*)"{dq_body}" """,
+    )
+    for pat in patterns:
+        for match in re.finditer(pat.rstrip(), sanitized, re.I | re.S):
+            val = (
+                match.group(1)
+                .replace("'\"'\"'", "'")
+                .replace("'\\''", "'")
+                .replace('\\"', '"')
+                .strip()
+            )
+            if val and "=" in val:
+                regex_parts.append(val)
+    if regex_parts:
+        return normalize_cookie_pairs("; ".join(regex_parts))
+    return ""
+
+
+def _extract_curl_cookie(raw_text: str) -> str:
+    """从 Copy as cURL (bash/cmd/all) 字符串中提取 Cookie，多命令时优先保留 gemini.google.com。"""
+    if re.search(r'\^\r?\n|\^"', raw_text):
+        joined = _normalize_cmd_curl(raw_text)
+    else:
+        joined = re.sub(r"\\\r?\n\s*", " ", raw_text)
+
+    sanitized = re.sub(
+        r"(?:(?<=^)|(?<=\s)|(?<=-b)|(?<=-H)|(?<==))\$'((?:\\.|[^'\\])*)'",
+        _decode_ansi_c_token,
+        joined,
+    )
+
+    # 检测 Copy all as cURL 多条 curl 命令，按目标域名优先级筛选，防止 accounts/ogs 子域覆盖 Gemini Cookie
+    segments = [
+        seg.strip()
+        for seg in re.split(r"(?:^|\n|;)\s*(?=curl\b)", sanitized, flags=re.I)
+        if seg.strip()
+    ]
+    if len(segments) > 1:
+        by_rank: dict[int, list[str]] = {}
+        for seg in segments:
+            cookie_val = _extract_single_curl_cookie(seg)
+            if not cookie_val:
+                continue
+            rank = _curl_segment_priority(seg)
+            by_rank.setdefault(rank, []).append(cookie_val)
+        for rank in (3, 2, 1, 0):
+            if by_rank.get(rank):
+                return normalize_cookie_pairs("; ".join(by_rank[rank]))
+        return ""
+
+    return _extract_single_curl_cookie(sanitized)
+
+
+def _extract_powershell_cookie(text: str) -> str:
+    """从浏览器 Copy as PowerShell 中提取适用于 gemini.google.com 的 Cookie。"""
+    ranked: list[tuple[int, str]] = []
+    # 1. $session.Cookies.Add((New-Object System.Net.Cookie("NAME", "VALUE", "/", ".google.com")))
+    for m in re.finditer(
+        r"""System\.Net\.Cookie\(\s*["']([^"']+)["']\s*,\s*["']([^"']*)["'](?:\s*,\s*["'][^"']*["']\s*,\s*["']([^"']*)["'])?""",
+        text,
+        re.I,
+    ):
+        name, val, domain = m.group(1).strip(), m.group(2).strip(), (m.group(3) or "")
+        rank = _domain_match_rank(domain)
+        if name and rank > 0:
+            ranked.append((rank, f"{name}={val}"))
+
+    # 2. -Headers @{"cookie"="..."} 或 "cookie" = "..."
+    for m in re.finditer(r"""["']cookie["']\s*=\s*["']((?:`.|[^"'])+)["']""", text, re.I):
+        val = m.group(1).replace('`"', '"').replace("`'", "'")
+        ranked.append((2, val))
+
+    return _merge_ranked_cookie_pairs(ranked) if ranked else ""
+
+
+def _extract_json_string_after_key(text: str, key_pattern: str) -> str:
+    """在 JS/JSON 片段（如 Copy as fetch Node.js）中提取指定键对应的字符串值，兼容转义引号。"""
+    for m in re.finditer(key_pattern + r"\s*:\s*", text, re.I):
+        pos = m.end()
+        if pos >= len(text):
+            continue
+        quote = text[pos]
+        if quote == '"':
+            try:
+                val, _ = json.JSONDecoder().raw_decode(text, pos)
+                if isinstance(val, str) and val.strip():
+                    return val.strip()
+            except json.JSONDecodeError:
+                pass
+        elif quote == "'":
+            end = pos + 1
+            chars: list[str] = []
+            while end < len(text):
+                ch = text[end]
+                if ch == "\\" and end + 1 < len(text):
+                    chars.append(text[end + 1])
+                    end += 2
+                    continue
+                if ch == "'":
+                    return "".join(chars).strip()
+                chars.append(ch)
+                end += 1
+    return ""
+
+
+def _is_netscape_cookie_cols(cols: list[str]) -> bool:
+    """精准区分 Netscape cookies.txt (domain, flag, path, secure, expiry, name, value) 与 Chrome 表格。"""
+    if len(cols) < 7:
+        return False
+    domain = cols[0].strip().lower()
+    flag = cols[1].strip().upper()
+    secure = cols[3].strip().upper()
+    expiry = cols[4].strip()
+    return (
+        ("." in domain or domain == "localhost")
+        and flag in ("TRUE", "FALSE")
+        and secure in ("TRUE", "FALSE")
+        and bool(re.fullmatch(r"-?\d+", expiry))
+    )
+
+
+def extract_authuser_from_raw(raw: str) -> str | None:
+    """从输入（如 Copy as cURL / fetch / Request Headers）识别显式的多账号槽位（如 /u/1/ 或 ?authuser=1）；未带槽位时返回 None 以便尊重 config.json auth.authuser。"""
+    if not raw:
+        return None
+    m_path = re.search(r"https?://gemini\.google\.com/u/(\d+)/", raw, re.I)
+    if m_path:
+        return m_path.group(1)
+    m_qs = re.search(r"[?&]authuser=(\d+)\b", raw, re.I)
+    if m_qs:
+        return m_qs.group(1)
+    return None
+
+
+def parse_cookie_input(raw: str) -> str:
+    """支持 Copy as cURL (bash/cmd/all)、PowerShell、JSON 数组/对象、fetch(Node.js)、Application 表格、Netscape、Request Headers 与裸 Cookie。"""
+    text = raw.strip()
+    if not text:
+        return ""
+
+    # 兼容直接从文档/终端复制时带上的提示符前缀（如 "$ curl ..." 或 "% curl ..."）
+    curl_candidate = re.sub(r"^\s*[$%#>]\s+(?=curl\b)", "", text, flags=re.I)
+
+    # 1. 浏览器 Copy as cURL（兼容 POSIX \ 与 Windows ^ 续行与 ^" 转义）
+    if re.search(r"^\s*curl\b", curl_candidate, re.I):
+        return _extract_curl_cookie(curl_candidate)
+
+    # 2. 浏览器 Copy as PowerShell
+    if re.search(r"Invoke-WebRequest|Invoke-RestMethod|System\.Net\.Cookie", text, re.I):
+        return _extract_powershell_cookie(text)
+
+    # 3. JSON Cookie 数组或键值对象导出（如 Cookie-Editor 数组、{"__Secure-1PSID": "..."} 或 {"headers": {"cookie": "..."}}）
+    if text.startswith(("[", "{")):
+        try:
+            loaded = json.loads(text)
+        except json.JSONDecodeError:
+            loaded = None
+        if isinstance(loaded, list) and loaded and all(isinstance(x, dict) for x in loaded):
+            ranked_json: list[tuple[int, str]] = []
+            for item in loaded:
+                name = str(item.get("name", "") or "").strip()
+                val = str(item.get("value", "") or "").strip()
+                domain = str(item.get("domain", "") or "")
+                rank = _domain_match_rank(domain)
+                if name and rank > 0:
+                    ranked_json.append((rank, f"{name}={val}"))
+            if ranked_json:
+                return _merge_ranked_cookie_pairs(ranked_json)
+        elif isinstance(loaded, dict):
+            headers_obj = loaded.get("headers")
+            if isinstance(headers_obj, dict):
+                for hk, hv in headers_obj.items():
+                    if str(hk).lower() == "cookie" and isinstance(hv, str) and hv.strip():
+                        return normalize_cookie_pairs(hv)
+            if isinstance(loaded.get("cookie"), str) and "=" in loaded["cookie"]:
+                return normalize_cookie_pairs(loaded["cookie"])
+            cookies_sub = loaded.get("cookies") if isinstance(loaded.get("cookies"), dict) else loaded
+            if isinstance(cookies_sub, dict):
+                kv_pairs = [
+                    f"{k.strip()}={v.strip()}"
+                    for k, v in cookies_sub.items()
+                    if isinstance(k, str)
+                    and isinstance(v, str)
+                    and re.fullmatch(r"[A-Za-z0-9_.-]+", k.strip())
+                    and v.strip()
+                ]
+                if kv_pairs:
+                    return normalize_cookie_pairs("; ".join(kv_pairs))
+
+    # 4. 浏览器 Copy as fetch / JS 对象片段
+    if "fetch(" in text or re.search(r"""["']cookie["']\s*:""", text, re.I):
+        extracted = _extract_json_string_after_key(text, r"""["']cookie["']""")
+        if extracted:
+            return normalize_cookie_pairs(extracted)
+        if "fetch(" in text:
+            return ""
+
+    # 5. export GEMINI_COOKIE="..." / GEMINI_COOKIE=... 单行导出
+    env_match = re.match(r"""^\s*(?:export\s+)?GEMINI_COOKIE\s*=\s*(.+?)\s*$""", text, re.S)
+    if env_match:
+        val = env_match.group(1).strip()
+        if (val.startswith('"') and val.endswith('"')) or (val.startswith("'") and val.endswith("'")):
+            val = val[1:-1]
+        if "=" in val and "$(" not in val:
+            return normalize_cookie_pairs(val)
+        return ""
+
+    # 6. Tab 分隔格式：精准区分 Netscape cookies.txt、Chrome Application Cookies 表格（9~12 列）、cookie\t... 与 2 列 Name\tValue 表
+    lines = text.splitlines()
+    ranked_tab_pairs: list[tuple[int, str]] = []
+    two_col_kv_pairs: list[str] = []
+    saw_tab_cookie_line = False
+    for line in lines:
+        stripped = line.strip()
+        if not stripped:
+            continue
+        candidate = stripped[10:] if stripped.startswith("#HttpOnly_") else stripped
+        if candidate.startswith("#"):
+            continue
+        cols = candidate.split("\t")
+        if _is_netscape_cookie_cols(cols):
+            saw_tab_cookie_line = True
+            rank = _domain_match_rank(cols[0])
+            if rank > 0 and cols[5].strip():
+                ranked_tab_pairs.append((rank, f"{cols[5].strip()}={cols[6].strip()}"))
+        elif len(cols) >= 3 and re.fullmatch(r"[A-Za-z0-9_.-]+", cols[0].strip()):
+            # Chrome / Edge DevTools -> Application -> Cookies (Name\tValue\tDomain\tPath\t...)
+            domain_col = cols[2].strip()
+            if "." in domain_col:
+                saw_tab_cookie_line = True
+                rank = _domain_match_rank(domain_col)
+                if rank > 0:
+                    ranked_tab_pairs.append((rank, f"{cols[0].strip()}={cols[1].strip()}"))
+        elif len(cols) == 2 and cols[0].strip().rstrip(":").lower() == "cookie" and "=" in cols[1]:
+            saw_tab_cookie_line = True
+            ranked_tab_pairs.append((2, cols[1].strip().rstrip(";")))
+        elif (
+            len(cols) == 2
+            and re.fullmatch(r"[A-Za-z0-9_.-]+", cols[0].strip())
+            and cols[1].strip()
+            and not cols[0].strip().startswith(":")
+        ):
+            two_col_kv_pairs.append(f"{cols[0].strip()}={cols[1].strip()}")
+    if saw_tab_cookie_line:
+        return _merge_ranked_cookie_pairs(ranked_tab_pairs)
+    if two_col_kv_pairs:
+        merged_two_col = normalize_cookie_pairs("; ".join(two_col_kv_pairs))
+        if has_google_session_cookie(merged_two_col):
+            return merged_two_col
+
+    # 7. Chrome DevTools Request Headers 块（兼容同行 cookie: ...、Tab 分隔 cookie\t... 与两行 cookie:\n... / cookie\n...）
+    header_cookie_lines: list[str] = []
+    idx = 0
+    while idx < len(lines):
+        line = lines[idx]
+        same_line = re.match(r"^\s*cookie\s*(?::|\t)\s*(.+)$", line, re.I)
+        if same_line and "=" in same_line.group(1):
+            header_cookie_lines.append(same_line.group(1).strip().rstrip(";"))
+            idx += 1
+            continue
+        if re.match(r"^\s*cookie\s*:?\s*$", line, re.I):
+            nxt_idx = idx + 1
+            while nxt_idx < len(lines) and not lines[nxt_idx].strip():
+                nxt_idx += 1
+            if nxt_idx < len(lines) and "=" in lines[nxt_idx]:
+                header_cookie_lines.append(lines[nxt_idx].strip().rstrip(";"))
+                idx = nxt_idx + 1
+                continue
+        idx += 1
+    if header_cookie_lines:
+        return normalize_cookie_pairs("; ".join(header_cookie_lines))
+
+    # 8. 裸 k=v; k2=v2 字符串（先拦截明显的 URL / Shell 命令误粘贴）
+    if re.match(r"^(?:https?://|agx\b|export\s+|source\s+|cd\s+|ls\b|python3?\b)", text, re.I):
+        return ""
+    cleaned_lines = [
+        re.sub(r"^cookie\s*(?::|\t)\s*", "", s, flags=re.I).rstrip(";")
+        for line in lines
+        if (s := line.strip())
+    ]
+    return normalize_cookie_pairs("; ".join(cleaned_lines))
+
+
+def cookie_to_dict(cookie_str: str) -> dict[str, str]:
+    """将标准 Cookie 字符串解析为字典。"""
+    result: dict[str, str] = {}
+    for part in cookie_str.split(";"):
+        chunk = part.strip()
+        if not chunk or "=" not in chunk:
+            continue
+        key, _, val = chunk.partition("=")
+        k = key.strip()
+        if k:
+            result[k] = val.strip()
+    return result
+
+
+def has_google_session_cookie(cookie_str: str) -> bool:
+    """判断清洗后的 Cookie 是否包含关键 Google 会话或签名字段。"""
+    cookies = cookie_to_dict(cookie_str)
+    return any(bool(cookies.get(k)) for k in GOOGLE_SESSION_COOKIE_KEYS)
+
+
+def check_cookie_health(cookies: dict[str, str]) -> dict[str, Any]:
+    """检查登录态 Cookie 与 SAPISIDHASH 签名必需字段（含 B$a 回退规则）。"""
+    missing_core = [k for k in CORE_LOGIN_COOKIES if not cookies.get(k)]
+    has_sapisid = bool(cookies.get("SAPISID"))
+    has_1p = bool(cookies.get("__Secure-1PAPISID"))
+    has_3p = bool(cookies.get("__Secure-3PAPISID"))
+
+    if has_sapisid:
+        sapisidhash_source = "SAPISID"
+    elif has_3p:
+        sapisidhash_source = "__Secure-3PAPISID (回退)"
+    else:
+        sapisidhash_source = ""
+
+    missing_signing = []
+    if not sapisidhash_source:
+        missing_signing.append("SAPISID 或 __Secure-3PAPISID")
+    if not has_1p:
+        missing_signing.append("__Secure-1PAPISID")
+    if not has_3p:
+        missing_signing.append("__Secure-3PAPISID")
+
+    return {
+        "total_keys": len(cookies),
+        "missing_core": missing_core,
+        "core_ok": len(missing_core) == 0,
+        "sapisidhash_source": sapisidhash_source,
+        "signing_ok": bool(sapisidhash_source) and (has_1p or has_3p),
+        "missing_signing": missing_signing,
+    }
+
+
+def encode_varint(value: int) -> bytes:
+    """编码 Protobuf 无符号 varint。"""
+    out = bytearray()
+    v = int(value)
+    while True:
+        byte = v & 0x7F
+        v >>= 7
+        out.append(byte | 0x80 if v else byte)
+        if not v:
+            return bytes(out)
+
+
+def pv(field_num: int, value: int) -> bytes:
+    """编码 Protobuf varint 字段。"""
+    return encode_varint((field_num << 3) | 0) + encode_varint(value)
+
+
+def pb(field_num: int, data: bytes) -> bytes:
+    """编码 Protobuf length-delimited 字节字段。"""
+    return encode_varint((field_num << 3) | 2) + encode_varint(len(data)) + data
+
+
+def ps(field_num: int, text: str) -> bytes:
+    """编码 Protobuf UTF-8 字符串字段。"""
+    return pb(field_num, text.encode("utf-8"))
+
+
+def pp(field_num: int, values: list[int]) -> bytes:
+    """编码 Protobuf packed repeated varint 字段。"""
+    return pb(field_num, b"".join(encode_varint(v) for v in values))
+
+
+def b64_std(raw: bytes) -> str:
+    """对齐 Closure _.Na 的标准 Base64 编码（保留 +/ 与 =）。"""
+    return base64.b64encode(raw).decode("ascii")
+
+
+def build_ext_525001261(
+    bl: str,
+    locale: str = "",
+    timezone: str = "",
+    mode_category_num: int = 1,
+    thinking_level_num: int = 0,
+    mode_id: str = "",
+    routing_variant_id: str = "",
+) -> str:
+    """构造 x-goog-ext-525001261-bin（对齐 HvRw6c.js _.tIb）。"""
+    eff_locale = locale or _get_effective_locale()
+    eff_tz = timezone or _get_effective_timezone()
+    raw = pv(1, 1)
+    if mode_id:
+        raw += ps(5, mode_id)
+    raw += ps(7, eff_locale)
+    raw += pp(9, _get_effective_capabilities_ids())
+    if mode_category_num > 0:
+        raw += pv(15, mode_category_num)
+    if thinking_level_num > 0:
+        raw += pv(16, thinking_level_num)
+    raw += ps(17, str(uuid.uuid4()))
+    raw += pb(18, ps(1, bl))
+    if routing_variant_id:
+        raw += ps(26, routing_variant_id)
+    raw += ps(28, eff_tz)
+    return b64_std(raw)
+
+
+def build_ext_headers(
+    bl: str,
+    turn_id: str,
+    locale: str = "",
+    timezone: str = "",
+    mode_category_num: int = 1,
+    thinking_level_num: int = 0,
+    mode_id: str = "",
+    routing_variant_id: str = "",
+) -> dict[str, str]:
+    """构造 4 个二进制扩展头；73010990 全 false 时固定编码为 CAAQABgA。"""
+    return {
+        "x-goog-ext-525001261-bin": build_ext_525001261(
+            bl=bl,
+            locale=locale,
+            timezone=timezone,
+            mode_category_num=mode_category_num,
+            thinking_level_num=thinking_level_num,
+            mode_id=mode_id,
+            routing_variant_id=routing_variant_id,
+        ),
+        "x-goog-ext-73010989-bin": b64_std(pv(1, 0)),
+        "x-goog-ext-525005358-bin": b64_std(ps(1, turn_id) + pv(2, 1)),
+        "x-goog-ext-73010990-bin": b64_std(pv(1, 0) + pv(2, 0) + pv(3, 0)),
+    }
+
+
+def compute_sapisidhash(cookies: dict[str, str], origin: str = "") -> str:
+    """计算 SAPISIDHASH 三联签名，缺失 SAPISID 时自动回退到 __Secure-3PAPISID。"""
+    eff_origin = (origin or _get_origin()).rstrip("/")
+    ts = int(time.time())
+    s0 = cookies.get("SAPISID") or cookies.get("__Secure-3PAPISID", "")
+    s1 = cookies.get("__Secure-1PAPISID", "")
+    s3 = cookies.get("__Secure-3PAPISID", "")
+
+    def sign(prefix: str, val: str) -> str:
+        digest = hashlib.sha1(f"{ts} {val} {eff_origin}".encode("utf-8")).hexdigest()
+        return f"{prefix} {ts}_{digest}"
+
+    parts = []
+    if s0:
+        parts.append(sign("SAPISIDHASH", s0))
+    if s1:
+        parts.append(sign("SAPISID1PHASH", s1))
+    if s3:
+        parts.append(sign("SAPISID3PHASH", s3))
+    return " ".join(parts)
+
+
+def _curl_cfg_escape(value: str) -> str:
+    """转义 curl -K 配置文件双引号内的值并剥离 CR/LF，防止配置语法错位或头注入。"""
+    cleaned = value.replace("\r", "").replace("\n", "")
+    return cleaned.replace("\\", "\\\\").replace('"', '\\"')
+
+
+DEFAULT_STREAM_TIMEOUT = 600
+STREAM_CONNECT_TIMEOUT = 25
+MAX_STREAM_WALL_TIME = 3600
+
+
+def _build_curl_config(
+    url: str,
+    method: str = "GET",
+    headers: list[str] | None = None,
+    user_agent: str = "",
+    body_file: str | None = None,
+    follow_redirects: bool = False,
+    include_headers: bool = False,
+    connect_timeout: int | None = None,
+    max_time: int | None = None,
+    write_out: str | None = None,
+    https_only: bool = False,
+    max_redirs: int | None = None,
+) -> str:
+    """构造传递给系统 `curl -K` 的安全配置文本（避免 Cookie/XSRF/body 暴露在 ps aux 或触碰 ARG_MAX）。"""
+    eff_ua = user_agent or _get_effective_user_agent()
+    lines = [
+        f'url = "{_curl_cfg_escape(url)}"',
+        f'user-agent = "{_curl_cfg_escape(eff_ua)}"',
+    ]
+    proxy_url = _get_configured_proxy()
+    if proxy_url:
+        lines.append(f'proxy = "{_curl_cfg_escape(proxy_url)}"')
+    if https_only:
+        lines.append('proto = "=https"')
+        lines.append('proto-redir = "=https"')
+    if max_redirs is not None:
+        lines.append(f"max-redirs = {max(0, int(max_redirs))}")
+    if method and method.upper() != "GET":
+        lines.append(f'request = "{_curl_cfg_escape(method.upper())}"')
+    if follow_redirects:
+        lines.append("location")
+    if include_headers:
+        lines.append("include")
+    if connect_timeout is not None:
+        lines.append(f"connect-timeout = {max(1, int(connect_timeout))}")
+    if max_time is not None:
+        lines.append(f"max-time = {int(max_time)}")
+    if write_out is not None:
+        escaped_wo = write_out.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
+        lines.append(f'write-out = "{escaped_wo}"')
+    for hdr in headers or []:
+        lines.append(f'header = "{_curl_cfg_escape(hdr)}"')
+    if body_file is not None:
+        lines.append(f'data-binary = "@{_curl_cfg_escape(body_file)}"')
+    return "\n".join(lines) + "\n"
+
+
+def _write_temp_secret_bytes(dir_path: Path, filename: str, data: bytes) -> Path:
+    """在 0700 临时目录内写入 0600 临时文件。"""
+    fpath = dir_path / filename
+    fd = os.open(str(fpath), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "wb") as fh:
+        fh.write(data)
+    os.chmod(fpath, 0o600)
+    return fpath
+
+
+def run_curl_request(
+    url: str,
+    method: str = "GET",
+    headers: list[str] | None = None,
+    body: str | bytes | None = None,
+    follow_redirects: bool = False,
+    include_headers: bool = False,
+    timeout: int = 30,
+    with_meta: bool = False,
+    https_only: bool = False,
+    max_redirs: int | None = None,
+) -> tuple[str, str, str]:
+    """通过 `curl -K -` 执行请求，返回 (http_status, effective_url, body_text)。
+
+    所有敏感头与请求体均经标准输入配置或 0600 临时文件传递，不出现在进程参数表也不受 ARG_MAX 限制。
+    """
+    status_marker = "\n__HTTP_STATUS__:"
+    url_marker = "\n__EFFECTIVE_URL__:"
+    write_out = f"{status_marker}%{{http_code}}{url_marker}%{{url_effective}}" if with_meta else None
+    conn_to = min(_get_effective_connect_timeout(), max(1, int(timeout)))
+
+    with tempfile.TemporaryDirectory(prefix="agx_") as tmpdir:
+        os.chmod(tmpdir, 0o700)
+        body_path: str | None = None
+        if body is not None:
+            raw_bytes = body.encode("utf-8") if isinstance(body, str) else body
+            body_path = str(_write_temp_secret_bytes(Path(tmpdir), "body.bin", raw_bytes))
+
+        cfg_text = _build_curl_config(
+            url=url,
+            method=method,
+            headers=headers,
+            body_file=body_path,
+            follow_redirects=follow_redirects,
+            include_headers=include_headers,
+            connect_timeout=conn_to,
+            max_time=timeout,
+            write_out=write_out,
+            https_only=https_only,
+            max_redirs=max_redirs,
+        )
+        proc = subprocess.run(
+            ["curl", "-sS", "-K", "-"],
+            input=cfg_text.encode("utf-8"),
+            capture_output=True,
+            timeout=timeout + 5,
+        )
+        if proc.returncode != 0:
+            err = proc.stderr.decode("utf-8", errors="replace").strip() or f"exit code {proc.returncode}"
+            raise RuntimeError(f"curl 执行失败: {err}")
+        out = proc.stdout.decode("utf-8", errors="replace")
+
+    if not with_meta:
+        return "", "", out
+
+    eff_url = ""
+    http_status = ""
+    body_text = out
+    if url_marker in body_text:
+        body_text, _, eff_url = body_text.rpartition(url_marker)
+        eff_url = eff_url.strip()
+    if status_marker in body_text:
+        body_text, _, http_status = body_text.rpartition(status_marker)
+        http_status = http_status.strip()
+    return http_status, eff_url, body_text
+
+
+def run_curl(args: list[str], timeout: int = 30) -> str:
+    """执行系统 curl 命令并返回 stdout 文本（兼容直传参数调用）。"""
+    cmd = ["curl"] + args
+    proc = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout,
+    )
+    if proc.returncode != 0:
+        err = proc.stderr.strip() or f"exit code {proc.returncode}"
+        raise RuntimeError(f"curl 执行失败: {err}")
+    return proc.stdout
+
+
+def run_curl_with_status(args: list[str], timeout: int = 30) -> tuple[str, str]:
+    """执行 curl 并分离返回 (http_status, body_text)。"""
+    marker = "\n__HTTP_STATUS__:"
+    raw = run_curl(["-w", f"{marker}%{{http_code}}"] + args, timeout=timeout)
+    if marker in raw:
+        body, _, status = raw.rpartition(marker)
+        return status.strip(), body
+    return "", raw
+
+
+def load_cookie(cookie_file: Path | None = None) -> str:
+    """按优先级加载 Cookie：显式文件 > 环境变量 GEMINI_COOKIE > 默认 cookie.txt。"""
+    if cookie_file is not None:
+        if not cookie_file.exists():
+            raise FileNotFoundError(f"未找到指定的 Cookie 文件: {cookie_file}")
+        return parse_cookie_input(cookie_file.read_text(encoding="utf-8"))
+
+    env_cookie = os.environ.get("GEMINI_COOKIE", "").strip()
+    if env_cookie:
+        return parse_cookie_input(env_cookie)
+
+    if COOKIE_FILE.exists():
+        return parse_cookie_input(COOKIE_FILE.read_text(encoding="utf-8"))
+    return ""
+
+
+def load_state() -> dict[str, Any]:
+    """读取本地会话状态缓存（受跨进程排他锁保护）。"""
+    with _state_flock():
+        if not STATE_FILE.exists():
+            return {}
+        try:
+            data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
+        except (json.JSONDecodeError, OSError):
+            return {}
+
+
+def pick_best_account_model(state: dict[str, Any] | None = None) -> tuple[str, str]:
+    """根据当前账号 otAQ7b 实时下发的 available_models 动态选择该账号订阅下的最优可用模型与思考强度。"""
+    st = state if isinstance(state, dict) else {}
+    avail = st.get("available_models")
+    if not isinstance(avail, list) or not avail:
+        return "auto", "auto"
+    tier_order: tuple[tuple[str, str, str], ...] = (
+        ("MODE_CATEGORY_ULTRA", "ultra", "max"),
+        ("MODE_CATEGORY_PRO", "pro", "max"),
+        ("MODE_CATEGORY_THINKING", "thinking", "high"),
+        ("MODE_CATEGORY_FAST_DYNAMIC_THINKING", "fast-dynamic", "high"),
+        ("MODE_CATEGORY_FLASH_PLUS", "flash-plus", "auto"),
+        ("MODE_CATEGORY_FAST", "fast", "auto"),
+        ("MODE_CATEGORY_FLASH_LITE", "flash-lite", "auto"),
+        ("MODE_CATEGORY_AUTO", "auto", "auto"),
+    )
+    for cat_enum, fallback_alias, rec_effort in tier_order:
+        for rec in avail:
+            if not isinstance(rec, dict):
+                continue
+            if str(rec.get("mode_category") or "").strip() == cat_enum:
+                aliases = model_short_aliases(rec)
+                chosen = aliases[0] if aliases else (str(rec.get("id") or "").strip() or fallback_alias)
+                return chosen, rec_effort
+    first = next((r for r in avail if isinstance(r, dict)), None)
+    if first:
+        aliases = model_short_aliases(first)
+        return (aliases[0] if aliases else (str(first.get("id") or "auto"))), "auto"
+    return "auto", "auto"
+
+
+def _normalize_feature_mode_key(raw_feature: str | None, state: dict[str, Any] | None = None) -> str:
+    val = str(raw_feature or "").strip().lower()
+    if val in ("standard", "none", "app", "web"):
+        return "chat"
+    if not val or val == "auto":
+        st = state if isinstance(state, dict) else {}
+        return "remy" if bool(st.get("agent_supported", True)) else "chat"
+    return val
+
+
+def get_effective_defaults(state: dict[str, Any]) -> dict[str, str]:
+    """合并内置自适应默认配置、`agx use` 状态、`config.json` 显式用户覆写与 `AGX_*` 环境变量。"""
+    merged = dict(BUILTIN_DEFAULTS)
+
+    saved = state.get("defaults")
+    if isinstance(saved, dict):
+        for key in BUILTIN_DEFAULTS:
+            if key in saved and isinstance(saved[key], str):
+                if key in ("mode_id", "routing_variant_id") or saved[key] != "":
+                    merged[key] = saved[key]
+
+    try:
+        import user_config as _uc
+
+        raw_disk = _uc.load_raw_disk_config()
+        disk_defs = raw_disk.get("defaults") if isinstance(raw_disk.get("defaults"), dict) else {}
+    except Exception:  # noqa: BLE001
+        disk_defs = {}
+    for key in BUILTIN_DEFAULTS:
+        if key in disk_defs and isinstance(disk_defs[key], str):
+            if key in ("mode_id", "routing_variant_id") or disk_defs[key] != "":
+                merged[key] = disk_defs[key]
+
+    env_map = (
+        ("AGX_DEFAULT_MODEL", "model"),
+        ("AGX_DEFAULT_MODE_ID", "mode_id"),
+        ("AGX_DEFAULT_EFFORT", "effort"),
+        ("AGX_DEFAULT_TRANSPORT", "mode"),
+        ("AGX_FEATURE_MODE", "feature_mode"),
+    )
+    for env_k, key in env_map:
+        ev = os.environ.get(env_k, "").strip()
+        if ev:
+            merged[key] = ev
+
+    best_m, best_e = pick_best_account_model(state)
+    if merged["model"].strip().lower() in ("", "auto-best", "best"):
+        merged["model"] = best_m
+    if merged["effort"].strip().lower() in ("", "auto-best", "best"):
+        merged["effort"] = best_e
+    merged["feature_mode"] = _normalize_feature_mode_key(merged["feature_mode"], state)
+    if merged["feature_mode"] not in FEATURE_MODE_MAP:
+        merged["feature_mode"] = "remy" if bool(state.get("agent_supported", True)) else "chat"
+    return merged
+
+
+def save_state(state: dict[str, Any]) -> None:
+    """保存会话状态并保持 0600 权限（受跨进程排他锁保护）。"""
+    with _state_flock():
+        write_secret_file(
+            STATE_FILE,
+            json.dumps(state, ensure_ascii=False, indent=2) + "\n",
+        )
+
+
+def save_env_file(state: dict[str, Any]) -> None:
+    """生成可直接 source 的环境变量文件（不硬编码明文 Cookie）。"""
+    defaults = get_effective_defaults(state)
+    rpc_prefix = normalize_rpc_prefix(str(state.get("rpc_prefix", DEFAULT_RPC_PREFIX)))
+    cookie_path_q = shlex.quote(str(COOKIE_FILE))
+    lines = [
+        "# 由 agx sync 自动生成；可安全 source",
+        f'if [ -f {cookie_path_q} ]; then export GEMINI_COOKIE="$(cat {cookie_path_q})"; fi',
+        f"export GEMINI_BL={shlex.quote(str(state.get('bl', DEFAULT_BL)))}",
+        f"export GEMINI_FSID={shlex.quote(str(state.get('f_sid', '')))}",
+        f"export GEMINI_SNLM0E={shlex.quote(str(state.get('snlm0e', '')))}",
+        f"export GEMINI_PI9WOB={shlex.quote(str(state.get('server_token', '')))}",
+        f"export GEMINI_API_KEY={shlex.quote(str(state.get('api_key', DEFAULT_API_KEY)))}",
+        f"export GEMINI_AUTHUSER={shlex.quote(str(state.get('authuser', '0')))}",
+        f"export GEMINI_RPC_PREFIX={shlex.quote(rpc_prefix)}",
+        f"export GEMINI_XSRF={shlex.quote(str(state.get('graphql_xsrf', '')))}",
+        f"export GEMINI_PA_HOST={shlex.quote(str(state.get('pa_host', DEFAULT_PA_HOST)))}",
+        f"export GEMINI_MODEL={shlex.quote(defaults['model'])}",
+        f"export GEMINI_MODE_ID={shlex.quote(defaults['mode_id'])}",
+        f"export GEMINI_EFFORT={shlex.quote(defaults['effort'])}",
+    ]
+    write_secret_file(ENV_FILE, "\n".join(lines) + "\n")
+
+
+def parse_wiz_global_data(html: str) -> dict[str, Any]:
+    """从 /agent 页面 HTML 使用 JSONDecoder.raw_decode 稳健提取 window.WIZ_global_data。"""
+    match = re.search(r"window\.WIZ_global_data\s*=\s*", html)
+    if not match:
+        raise ValueError("未能从 /agent 页面提取 window.WIZ_global_data（可能被重定向到了登录页或风控页）")
+    decoder = json.JSONDecoder()
+    obj, _ = decoder.raw_decode(html, match.end())
+    if not isinstance(obj, dict):
+        raise ValueError("window.WIZ_global_data 不是合法的 JSON 对象")
+    return obj
+
+
+def extract_flags(wiz: dict[str, Any]) -> dict[str, Any]:
+    """容错解析 TSDtV 中的实验开关字典。"""
+    raw_tsdtv = wiz.get("TSDtV")
+    if not raw_tsdtv:
+        return {}
+    try:
+        parsed = json.loads(raw_tsdtv) if isinstance(raw_tsdtv, str) else raw_tsdtv
+    except json.JSONDecodeError:
+        return {}
+    flags = parsed.get("flags", {}) if isinstance(parsed, dict) else {}
+    return {fid: flags.get(fid, "(未下发)") for fid in FLAG_LABELS}
+
+
+def strip_xssi_prefix(text: str) -> str:
+    """条件剥离 Google API 可选的 )]}' 防 XSSI 前缀。"""
+    cleaned = text.lstrip()
+    if cleaned.startswith(")]}'"):
+        newline_idx = cleaned.find("\n")
+        return cleaned[newline_idx + 1 :] if newline_idx != -1 else ""
+    return cleaned
+
+
+def fetch_graphql_xsrf(
+    cookie_str: str,
+    rpc_prefix: str = DEFAULT_RPC_PREFIX,
+    timeout: int = 20,
+) -> tuple[str, str]:
+    """请求 GraphQL XSRF 令牌并严格校验 HTTP 200 与纯文本格式，避免把 HTML 错误页误当令牌。"""
+    xsrf_url = build_rpc_endpoints(rpc_prefix)["xsrf_url"]
+    headers = ["Accept: text/plain"]
+    if cookie_str:
+        headers.append(f"Cookie: {cookie_str}")
+    status, _, body = run_curl_request(
+        url=xsrf_url,
+        method="GET",
+        headers=headers,
+        timeout=timeout,
+        with_meta=True,
+    )
+    token = body.strip("\r\n ")
+    if status != "200" or not token:
+        return status, ""
+    if token.startswith("<") or "\n" in token or "\r" in token or len(token) > 512:
+        return status, ""
+    return status, token
+
+
+def call_batchexecute(
+    rpc_id: str,
+    inner_payload: str,
+    cookie_str: str,
+    bl: str,
+    f_sid: str = "",
+    snlm0e: str = "",
+    rpc_prefix: str = DEFAULT_RPC_PREFIX,
+    timeout: int = 20,
+    source_path: str = "/agent",
+) -> tuple[str, list[list[Any]]]:
+    """调用 batchexecute 并解析 wrb.fr / er 响应行。"""
+    batchexecute_url = build_rpc_endpoints(rpc_prefix)["batchexecute_url"]
+    reqid = str(int(time.time() * 1000) % 900000 + 100000)
+    eff_bl = bl or _get_effective_default_bl()
+    eff_origin = _get_origin()
+    clean_sp = "/" + str(source_path or "/agent").strip().lstrip("/")
+    if clean_sp not in ("/agent", "/app"):
+        clean_sp = "/agent"
+    url = (
+        f"{batchexecute_url}?rpcids={urllib.parse.quote(rpc_id, safe='')}"
+        f"&source-path={urllib.parse.quote(clean_sp, safe='/')}&bl={urllib.parse.quote(eff_bl, safe='')}"
+        f"&hl=en-US&_reqid={reqid}&rt=c"
+    )
+    if f_sid:
+        url += f"&f.sid={urllib.parse.quote(f_sid, safe='')}"
+
+    f_req = json.dumps([[[rpc_id, inner_payload, None, "generic"]]], separators=(",", ":"))
+    form_fields: list[tuple[str, str]] = [("f.req", f_req)]
+    if snlm0e:
+        form_fields.append(("at", snlm0e))
+    encoded_body = urllib.parse.urlencode(form_fields)
+
+    headers = [
+        f"Origin: {eff_origin}",
+        f"Referer: {eff_origin}{clean_sp}",
+        "X-Same-Domain: 1",
+        "Content-Type: application/x-www-form-urlencoded;charset=UTF-8",
+    ]
+    if cookie_str:
+        headers.append(f"Cookie: {cookie_str}")
+
+    http_status, _, body_text = run_curl_request(
+        url=url,
+        method="POST",
+        headers=headers,
+        body=encoded_body,
+        timeout=timeout,
+        with_meta=True,
+    )
+    entries: list[list[Any]] = []
+    cleaned = strip_xssi_prefix(body_text)
+    for line in cleaned.splitlines():
+        s = line.strip()
+        if not s.startswith("["):
+            continue
+        try:
+            row = json.loads(s)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(row, list):
+            for entry in row:
+                if isinstance(entry, list) and len(entry) >= 3:
+                    entries.append(entry)
+    return http_status, entries
+
+
+def fetch_available_models(
+    cookie_str: str,
+    bl: str,
+    f_sid: str = "",
+    snlm0e: str = "",
+    rpc_prefix: str = DEFAULT_RPC_PREFIX,
+    source_path: str = "/agent",
+) -> list[dict[str, str]]:
+    """通过 batchexecute otAQ7b (GetUserStatus) 拉取当前账号实时可用模型列表（含 item[17] modeCategory）。"""
+    try:
+        _, entries = call_batchexecute(
+            rpc_id="otAQ7b",
+            inner_payload="[]",
+            cookie_str=cookie_str,
+            bl=bl,
+            f_sid=f_sid,
+            snlm0e=snlm0e,
+            rpc_prefix=rpc_prefix,
+            timeout=20,
+            source_path=source_path,
+        )
+    except Exception:
+        return []
+
+    models: list[dict[str, str]] = []
+    for entry in entries:
+        if entry[0] == "wrb.fr" and entry[1] == "otAQ7b" and entry[2]:
+            try:
+                data = json.loads(entry[2])
+            except json.JSONDecodeError:
+                continue
+            if not (isinstance(data, list) and len(data) > 15 and isinstance(data[15], list)):
+                continue
+            for item in data[15]:
+                if not (isinstance(item, list) and len(item) >= 3):
+                    continue
+                mid = str(item[0] or "").strip()
+                if not mid:
+                    continue
+                # 对齐 vLefie.js _.Qkd.prototype.wF = _.Rf(this, 18) -> index 17
+                cat_enum = ""
+                if len(item) > 17 and isinstance(item[17], int):
+                    cat_enum = MODE_CATEGORY_INT_TO_ENUM.get(item[17], "")
+                models.append({
+                    "id": mid,
+                    "title": str(item[1] or "").strip(),
+                    "description": str(item[2] or "").strip(),
+                    "mode_category": cat_enum,
+                })
+    return models
+
+
+def find_model_record(
+    mode_cat_enum: str,
+    mode_id: str,
+    state: dict[str, Any],
+) -> dict[str, Any] | None:
+    """按 mode_id 或 mode_category 从已同步的 available_models 查找对应模型信息。"""
+    avail = state.get("available_models", [])
+    if not isinstance(avail, list):
+        return None
+    target_id = (mode_id or "").strip().lower()
+    if target_id:
+        for item in avail:
+            if isinstance(item, dict) and str(item.get("id", "")).strip().lower() == target_id:
+                return item
+    if mode_cat_enum:
+        cat_matches = [
+            item
+            for item in avail
+            if isinstance(item, dict) and str(item.get("mode_category", "")).strip() == mode_cat_enum
+        ]
+        if len(cat_matches) == 1:
+            return cat_matches[0]
+    return None
+
+
+def model_display_name_from_record(rec: dict[str, Any]) -> str:
+    """提取适合展示的真实模型名称（如 4 Carbon / 4 Neon / 4 Hydrogen / Auto）。"""
+    title = str(rec.get("title", "") or "").strip()
+    desc = str(rec.get("description", "") or "").strip()
+    if desc and len(desc) <= 24 and "." not in desc and title and title.lower() in desc.lower():
+        return desc
+    return title or desc
+
+
+def model_short_aliases(rec: dict[str, Any]) -> list[str]:
+    """为实时可用模型生成可直接用于 -m 的快捷别名列表。"""
+    aliases: list[str] = []
+    title = str(rec.get("title", "") or "").strip()
+    desc = str(rec.get("description", "") or "").strip()
+    cat = str(rec.get("mode_category", "") or "").strip()
+
+    sources: list[str] = []
+    if title:
+        sources.append(title)
+    if desc and len(desc) <= 24 and "." not in desc and title and title.lower() in desc.lower():
+        sources.append(desc)
+
+    for source in sources:
+        words = [w.lower() for w in re.split(r"[\s_-]+", source) if w and not w.isdigit()]
+        if len(words) == 1 and words[0] not in aliases:
+            aliases.append(words[0])
+        elif len(words) > 1:
+            hyphen = re.sub(r"[\s_]+", "-", source.lower())
+            if hyphen not in aliases:
+                aliases.append(hyphen)
+            alnum_hyphen = re.sub(r"[^a-z0-9]+", "-", source.lower()).strip("-")
+            if alnum_hyphen and alnum_hyphen not in aliases:
+                aliases.append(alnum_hyphen)
+
+    for alias, (enum_name, _) in MODE_CATEGORY_SPECS.items():
+        if enum_name == cat and alias not in aliases:
+            aliases.append(alias)
+            break
+    return aliases
+
+
+def format_model_display(
+    mode_cat_enum: str,
+    mode_id: str,
+    state: dict[str, Any],
+) -> str:
+    """组合真实模型名与类别短名，例如 '4 Carbon (ultra)' 或 '4 Neon (pro)'。"""
+    rec = find_model_record(mode_cat_enum, mode_id, state)
+    short_cat = ""
+    for alias, (enum_name, _) in MODE_CATEGORY_SPECS.items():
+        if enum_name == mode_cat_enum:
+            short_cat = alias
+            break
+
+    if rec is not None:
+        name = model_display_name_from_record(rec)
+        if name:
+            if short_cat and name.lower() != short_cat:
+                return f"{name} ({short_cat})"
+            return name
+    if mode_cat_enum and mode_cat_enum != "MODE_CATEGORY_UNSPECIFIED":
+        return f"{mode_cat_enum} ({short_cat})" if short_cat else mode_cat_enum
+    return mode_id or "(自动)"
+
+
+def resolve_model_spec(
+    model_input: str,
+    mode_id_override: str,
+    state: dict[str, Any],
+) -> tuple[str, int, str]:
+    """将模型别名、真实代号（如 carbon/neon/hydrogen）、枚举名、或 16 位 hex ID 解析为 (类别枚举, 类别整数, modeId)。"""
+    raw = (model_input or "").strip()
+    if raw.lower() in ("auto-best", "best"):
+        raw, _ = pick_best_account_model(state)
+    override_id = (mode_id_override or "").strip()
+    if override_id.lower() in ("auto", "none", "clear"):
+        override_id = ""
+    avail = state.get("available_models", [])
+    if not isinstance(avail, list):
+        avail = []
+
+    def _auto_downgrade_if_unavailable(cat_enum: str, cat_num: int, resolved_id: str) -> tuple[str, int, str]:
+        """当账号已登录且拥有实时模型列表，但并不具备所请求的高阶订阅档位（如非 Ultra 账号请求 carbon/ultra）时，自动平滑适配到该账号最高可用档位。"""
+        if override_id or resolved_id or not avail or not bool(state.get("logged_in")):
+            return cat_enum, cat_num, resolved_id
+        if cat_enum in ("", "MODE_CATEGORY_AUTO", "MODE_CATEGORY_UNSPECIFIED"):
+            return cat_enum, cat_num, resolved_id
+        has_cat = any(isinstance(m, dict) and str(m.get("mode_category") or "").strip() == cat_enum for m in avail)
+        if has_cat:
+            return cat_enum, cat_num, resolved_id
+        cfg = _load_user_cfg()
+        allow_dg = bool(((cfg.get("defaults") or {}).get("auto_downgrade_model", True)))
+        if not allow_dg:
+            return cat_enum, cat_num, resolved_id
+        best_alias, _ = pick_best_account_model(state)
+        if best_alias and best_alias.lower() != raw.lower():
+            for m in avail:
+                if not isinstance(m, dict):
+                    continue
+                if best_alias in model_short_aliases(m) or str(m.get("id") or "") == best_alias:
+                    m_id = str(m.get("id") or "").strip()
+                    m_cat = str(m.get("mode_category") or "").strip()
+                    m_num = MODE_CATEGORY_ENUM_TO_INT.get(m_cat, 0)
+                    return m_cat, m_num, m_id
+        return cat_enum, cat_num, resolved_id
+
+    def match_available_id(target_title_key: str, target_cat_enum: str = "") -> str:
+        # 优先按 otAQ7b item[17] 下发的 mode_category 唯一匹配，再按 title/description 唯一匹配
+        if target_cat_enum:
+            cat_matches = [
+                str(m.get("id", "")).strip()
+                for m in avail
+                if isinstance(m, dict)
+                and str(m.get("mode_category", "")).strip() == target_cat_enum
+                and m.get("id")
+            ]
+            if len(cat_matches) == 1:
+                return cat_matches[0]
+        matches = [
+            str(m.get("id", "")).strip()
+            for m in avail
+            if isinstance(m, dict)
+            and (
+                re.sub(r"[\s_]+", "-", str(m.get("title", "")).strip().lower()) == target_title_key
+                or re.sub(r"[\s_]+", "-", str(m.get("description", "")).strip().lower()) == target_title_key
+            )
+            and m.get("id")
+        ]
+        return matches[0] if len(matches) == 1 else ""
+
+    if not raw:
+        if override_id:
+            norm_id = override_id.lower() if re.fullmatch(r"[0-9a-fA-F]{16}", override_id) else override_id
+            rec = find_model_record("", norm_id, state)
+            cat_enum = str(rec.get("mode_category", "")).strip() if rec else ""
+            cat_num = MODE_CATEGORY_ENUM_TO_INT.get(cat_enum, 0)
+            return cat_enum, cat_num, norm_id
+        return "MODE_CATEGORY_FAST", 1, match_available_id("fast", "MODE_CATEGORY_FAST")
+
+    lower_key = re.sub(r"[\s_]+", "-", raw.lower())
+    upper_key = re.sub(r"[\s-]+", "_", raw.upper())
+
+    if lower_key in MODE_CATEGORY_SPECS:
+        cat_enum, cat_num = MODE_CATEGORY_SPECS[lower_key]
+        resolved_id = override_id or match_available_id(lower_key, cat_enum)
+        return _auto_downgrade_if_unavailable(cat_enum, cat_num, resolved_id)
+
+    if upper_key in MODE_CATEGORY_ENUM_TO_INT:
+        cat_num = MODE_CATEGORY_ENUM_TO_INT[upper_key]
+        short = upper_key.removeprefix("MODE_CATEGORY_").lower().replace("_", "-")
+        resolved_id = override_id or match_available_id(short, upper_key)
+        return _auto_downgrade_if_unavailable(upper_key, cat_num, resolved_id)
+
+    if re.fullmatch(r"[0-9a-fA-F]{16}", raw):
+        norm_id = override_id or raw.lower()
+        cat_enum, cat_num = "", 0
+        for item in avail:
+            if isinstance(item, dict) and str(item.get("id", "")).lower() == norm_id:
+                item_cat = str(item.get("mode_category", "")).strip()
+                if item_cat in MODE_CATEGORY_ENUM_TO_INT and item_cat != "MODE_CATEGORY_UNSPECIFIED":
+                    cat_enum = item_cat
+                    cat_num = MODE_CATEGORY_ENUM_TO_INT[item_cat]
+                else:
+                    t_key = re.sub(r"[\s_]+", "-", str(item.get("title", "")).strip().lower())
+                    if t_key in MODE_CATEGORY_SPECS:
+                        cat_enum, cat_num = MODE_CATEGORY_SPECS[t_key]
+                break
+        return cat_enum, cat_num, norm_id
+
+    # 动态匹配 available_models（精确 title / description 归一化匹配 -> 唯一词元匹配，兼容 carbon/neon/hydrogen 等）
+    def _match_record_to_tuple(matched_item: dict[str, Any]) -> tuple[str, int, str]:
+        matched_id = override_id or str(matched_item.get("id", "")).strip()
+        item_cat = str(matched_item.get("mode_category", "")).strip()
+        if item_cat in MODE_CATEGORY_ENUM_TO_INT and item_cat != "MODE_CATEGORY_UNSPECIFIED":
+            return item_cat, MODE_CATEGORY_ENUM_TO_INT[item_cat], matched_id
+        return "", 0, matched_id
+
+    alnum_key = re.sub(r"[^a-z0-9]+", "-", raw.lower()).strip("-")
+    exact_matches = [
+        item
+        for item in avail
+        if isinstance(item, dict)
+        and (
+            re.sub(r"[\s_]+", "-", str(item.get("title", "")).strip().lower()) == lower_key
+            or re.sub(r"[\s_]+", "-", str(item.get("description", "")).strip().lower()) == lower_key
+            or (alnum_key and re.sub(r"[^a-z0-9]+", "-", str(item.get("title", "")).strip().lower()).strip("-") == alnum_key)
+            or (alnum_key and re.sub(r"[^a-z0-9]+", "-", str(item.get("description", "")).strip().lower()).strip("-") == alnum_key)
+        )
+    ]
+    if len(exact_matches) == 1:
+        return _match_record_to_tuple(exact_matches[0])
+
+    token_matches = []
+    for item in avail:
+        if not isinstance(item, dict):
+            continue
+        combined = f"{item.get('title', '')} {item.get('description', '')}".lower()
+        words = set(re.split(r"[\s_-]+", combined))
+        if lower_key in words or raw.lower() in words:
+            token_matches.append(item)
+    if len(token_matches) == 1:
+        return _match_record_to_tuple(token_matches[0])
+
+    # 当尚未同步 available_models（冷启动或无登录探活）时，为常见代号提供标准类别回退
+    fallback_cat = {
+        "carbon": "ultra",
+        "4-carbon": "ultra",
+        "gemini-4-carbon": "ultra",
+        "neon": "pro",
+        "4-neon": "pro",
+        "gemini-4-neon": "pro",
+        "hydrogen": "fast",
+        "4-hydrogen": "fast",
+        "gemini-4-hydrogen": "fast",
+    }.get(lower_key)
+    if fallback_cat and fallback_cat in MODE_CATEGORY_SPECS:
+        cat_enum, cat_num = MODE_CATEGORY_SPECS[fallback_cat]
+        return _auto_downgrade_if_unavailable(cat_enum, cat_num, override_id)
+
+    avail_hints = [
+        model_display_name_from_record(m)
+        for m in avail
+        if isinstance(m, dict) and model_display_name_from_record(m)
+    ]
+    hint_suffix = f"；当前账号实时模型: {', '.join(avail_hints)}" if avail_hints else ""
+    supported = ", ".join(MODE_CATEGORY_SPECS.keys())
+    raise ValueError(
+        f"未知的模型标识 '{raw}'。支持类别别名: {supported}{hint_suffix}"
+        "；或传入 16 位十六进制 modeId（可用 `agx models` 查看详情）。"
+    )
+
+
+def resolve_effort_spec(effort_input: str) -> tuple[str, int]:
+    """将用户传入的思考强度/effort 别名或枚举解析为 (枚举名, Protobuf 整数)。"""
+    raw = (effort_input or "").strip()
+    if not raw:
+        return "THINKING_LEVEL_UNSPECIFIED", 0
+
+    lower_key = re.sub(r"[\s_]+", "-", raw.lower())
+    upper_key = re.sub(r"[\s-]+", "_", raw.upper())
+
+    if lower_key in EFFORT_SPECS:
+        return EFFORT_SPECS[lower_key]
+    if upper_key in EFFORT_ENUM_TO_INT:
+        return upper_key, EFFORT_ENUM_TO_INT[upper_key]
+
+    raise ValueError(
+        f"未知的 effort 档位 '{raw}'。支持: auto / low(standard) / medium / "
+        "high(extended) / max(xhigh, deep-think) 或 THINKING_LEVEL_*。"
+    )
+
+
+def perform_sync(
+    cookie_file: Path | None = None,
+    allow_unauth: bool = False,
+    show_secrets: bool = False,
+    authuser_override: str | None = None,
+    palette: AnsiPalette | None = None,
+    quiet: bool = False,
+) -> dict[str, Any]:
+    """抓取 /agent 页面、GraphQL XSRF 与可用模型列表，并写入本地配置缓存。"""
+    pal = palette or AnsiPalette("auto")
+    cookie_str = load_cookie(cookie_file)
+    if not cookie_str and not allow_unauth:
+        raise RuntimeError(
+            "未检测到 Cookie。请运行 `agx login` 按提示复制浏览器请求，"
+            "或添加 --allow-unauth 进行无登录态探活。"
+        )
+
+    cookies = cookie_to_dict(cookie_str)
+    health = check_cookie_health(cookies)
+    prev = load_state()
+    ucfg = _load_user_cfg()
+    auth_cfg = ucfg.get("auth") if isinstance(ucfg.get("auth"), dict) else {}
+    proto_cfg = ucfg.get("protocol") if isinstance(ucfg.get("protocol"), dict) else {}
+
+    cfg_authuser = str(auth_cfg.get("authuser") or "auto").strip()
+    if authuser_override is not None and str(authuser_override).strip() and str(authuser_override).strip().lower() != "auto":
+        target_authuser = str(authuser_override).strip()
+    elif cfg_authuser and cfg_authuser.lower() != "auto":
+        target_authuser = cfg_authuser
+    else:
+        target_authuser = str(prev.get("authuser", "0") or "0")
+
+    cfg_page_path = str(auth_cfg.get("page_path") or "auto").strip().lower()
+    if cfg_page_path in ("/app", "app"):
+        candidate_paths = ["/app"]
+    elif cfg_page_path in ("/agent", "agent"):
+        candidate_paths = ["/agent"]
+    else:
+        candidate_paths = ["/agent", "/app"]
+
+    page_headers: list[str] = []
+    if cookie_str:
+        page_headers.append(f"Cookie: {cookie_str}")
+
+    wiz: dict[str, Any] | None = None
+    html = ""
+    chosen_page_path = candidate_paths[0]
+    agent_supported = chosen_page_path == "/agent"
+
+    for idx_p, cand_path in enumerate(candidate_paths):
+        page_url = build_agent_page_url(target_authuser, cand_path)
+        if not quiet:
+            print(pal.meta(f"[1/3] 正在抓取页面配置 ({page_url})..."), flush=True)
+        page_status, eff_u, raw_html = run_curl_request(
+            url=page_url,
+            method="GET",
+            headers=page_headers,
+            follow_redirects=True,
+            timeout=30,
+            with_meta=True,
+        )
+        if eff_u:
+            eff_host = urllib.parse.urlparse(eff_u).netloc.lower()
+            expected_host = urllib.parse.urlparse(_get_origin()).netloc.lower()
+            if eff_host and eff_host not in (expected_host, "gemini.google.com"):
+                raise RuntimeError(
+                    f"请求 {page_url} 被重定向至 {eff_host}（通常是 Cookie 已失效、需要重新登录或触发 Google 校验页），"
+                    "请在浏览器重新确认已登录 https://gemini.google.com 后再运行 `agx login`。"
+                )
+        if page_status and page_status not in ("200", "302"):
+            if idx_p + 1 < len(candidate_paths) and page_status in ("403", "404"):
+                continue
+            raise RuntimeError(f"请求 {page_url} 返回异常 HTTP {page_status}")
+        try:
+            wiz = parse_wiz_global_data(raw_html)
+            html = raw_html
+            chosen_page_path = cand_path
+            eff_path = urllib.parse.urlparse(eff_u).path.lower() if eff_u else cand_path
+            if cand_path == "/app" or (cand_path == "/agent" and eff_path.endswith("/app")):
+                agent_supported = False
+            else:
+                agent_supported = True
+            break
+        except ValueError:
+            if idx_p + 1 < len(candidate_paths):
+                continue
+            raise
+
+    assert wiz is not None
+    cfg_rpc_prefix = str(proto_cfg.get("rpc_prefix") or "").strip()
+    rpc_prefix = normalize_rpc_prefix(cfg_rpc_prefix or str(wiz.get("eptZe") or wiz.get("Im6cmf") or DEFAULT_RPC_PREFIX))
+
+    if not quiet:
+        print(pal.meta(f"[2/3] 正在获取 GraphQL XSRF 令牌 ({rpc_prefix}/graphql/xsrfToken)..."), flush=True)
+    _, graphql_xsrf = fetch_graphql_xsrf(cookie_str=cookie_str, rpc_prefix=rpc_prefix, timeout=20)
+
+    snlm0e = str(wiz.get("SNlM0e", "") or "")
+    email = str(wiz.get("oPEP7c", "") or "")
+    gaia_id = str(wiz.get("S06Grb", "") or "")
+    authuser_raw = str(wiz.get("QrtxK", "") or "").strip()
+    authuser = authuser_raw if authuser_raw else target_authuser
+    logged_in = bool(snlm0e or graphql_xsrf or email or gaia_id)
+    bl = str(wiz.get("cfb2h") or _get_effective_default_bl())
+    f_sid = str(wiz.get("FdrFJe") or "")
+
+    html_lang_m = re.search(r'<html[^>]*\blang=["\']([A-Za-z0-9_-]{2,16})["\']', html, re.I)
+    account_locale = str(wiz.get("TuX5cc") or (html_lang_m.group(1) if html_lang_m else "") or "").strip()
+    sig_m = re.search(
+        r'graphqlSubscriptionChatTransportSubscription["\']\s*[,:]\s*["\']([A-Za-z0-9+/=_-]{24,80})["\']',
+        html,
+    )
+    detected_gql_sig = sig_m.group(1) if sig_m else ""
+
+    flags_dict = extract_flags(wiz)
+    if str(flags_dict.get("45829880") or "").strip().lower() in ("false", "0"):
+        agent_supported = False
+    eff_page_path = "/app" if not agent_supported else chosen_page_path
+
+    if not quiet:
+        print(pal.meta("[3/3] 正在拉取当前账号实时可用模型 (otAQ7b)..."), flush=True)
+    available_models = fetch_available_models(
+        cookie_str=cookie_str,
+        bl=bl,
+        f_sid=f_sid,
+        snlm0e=snlm0e,
+        rpc_prefix=rpc_prefix,
+        source_path=eff_page_path,
+    )
+
+    state: dict[str, Any] = {
+        "synced_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "logged_in": logged_in,
+        "email": email,
+        "gaia_id": gaia_id,
+        "bl": bl,
+        "api_key": str(wiz.get("d2zJAe") or DEFAULT_API_KEY),
+        "f_sid": f_sid,
+        "snlm0e": snlm0e,
+        "server_token": str(wiz.get("PI9WOb") or ""),
+        "authuser": authuser,
+        "page_path": eff_page_path,
+        "agent_supported": agent_supported,
+        "account_locale": account_locale,
+        "rpc_prefix": rpc_prefix,
+        "pa_host": str(wiz.get("GK6dn") or _get_effective_pa_host()).rstrip("/"),
+        "graphql_xsrf": graphql_xsrf,
+        "flags": flags_dict,
+        "cookie_health": health,
+        "available_models": available_models,
+    }
+    if detected_gql_sig:
+        state["gql_sub_signature"] = detected_gql_sig
+    with _state_flock():
+        latest_prev = load_state() or prev
+        for keep_key in ("last_conversation", "defaults", "cookie_source"):
+            if keep_key in latest_prev:
+                state[keep_key] = latest_prev[keep_key]
+        save_state(state)
+        save_env_file(state)
+    if not quiet:
+        print_sync_report(state, show_secrets=show_secrets, palette=pal)
+    return state
+
+
+def print_sync_report(
+    state: dict[str, Any],
+    show_secrets: bool = False,
+    palette: AnsiPalette | None = None,
+) -> None:
+    """打印简体中文登录后配置状态与通道就绪报告。"""
+    pal = palette or AnsiPalette("auto")
+    health = state.get("cookie_health", {})
+    flags = state.get("flags", {})
+    defaults = get_effective_defaults(state)
+    models = state.get("available_models", [])
+    logged_in = bool(state.get("logged_in"))
+
+    try:
+        m_cat, _, m_id = resolve_model_spec(defaults["model"], defaults["mode_id"], state)
+        default_model_label = format_model_display(m_cat, m_id, state)
+    except ValueError:
+        default_model_label = defaults["model"]
+
+    print(pal.header("agx 登录配置同步报告"))
+    print(f"同步时间: {pal.meta(str(state.get('synced_at', '')))}")
+    status_badge = pal.ok("已登录") if logged_in else pal.warn("未登录 (仅探活模式)")
+    print(f"登录状态: {status_badge}")
+    if state.get("email") or state.get("gaia_id"):
+        print(
+            f"账号标识: email={mask_secret(state.get('email', ''), show_secrets)} | "
+            f"gaia_id={mask_secret(state.get('gaia_id', ''), show_secrets)} | "
+            f"authuser={state.get('authuser', '0')}"
+        )
+
+    print("")
+    print(pal.header("Cookie 检查"))
+    print(f"已解析键值数量: {health.get('total_keys', 0)}")
+    print(
+        f"核心会话 Cookie: {pal.ok('完整') if health.get('core_ok') else pal.warn('缺失: ' + ', '.join(health.get('missing_core', [])))}"
+    )
+    print(
+        f"WebChannel 签名 Cookie: "
+        f"{pal.ok('可用 (SAPISIDHASH 来源: ' + health.get('sapisidhash_source', '') + ')') if health.get('signing_ok') else pal.warn('缺失: ' + ', '.join(health.get('missing_signing', [])))}"
+    )
+
+    print("")
+    print(pal.header("当前默认对话配置 (可用 `agx use` 修改)"))
+    print(
+        f"模型={pal.model(default_model_label)} | input={defaults['model']} | "
+        f"mode_id={defaults['mode_id'] or '(自动)'} | "
+        f"effort={defaults['effort']} | mode={defaults['mode']} | feature={defaults['feature_mode']}"
+    )
+
+    print("")
+    print(pal.header("核心动态参数"))
+    print(f"bl (cfb2h): {state.get('bl', '')}")
+    print(f"f.sid (FdrFJe): {state.get('f_sid', '')}")
+    print(f"rpc_prefix: {state.get('rpc_prefix', DEFAULT_RPC_PREFIX)}")
+    print(f"pa_host (GK6dn): {state.get('pa_host', '')}")
+    print(f"api_key (d2zJAe): {mask_secret(state.get('api_key', ''), show_secrets)}")
+    print(f"X-Framework-XSRF-Token: {mask_secret(state.get('graphql_xsrf', ''), show_secrets)}")
+    print(f"at (SNlM0e): {mask_secret(state.get('snlm0e', ''), show_secrets)}")
+    print(f"X-Server-Token (PI9WOb): {mask_secret(state.get('server_token', ''), show_secrets)}")
+
+    plan_a_ready = bool(state.get("graphql_xsrf")) and bool(health.get("total_keys"))
+    plan_b_ready = bool(health.get("signing_ok")) and bool(state.get("api_key")) and logged_in
+    ctrl_ready = bool(state.get("snlm0e")) and bool(state.get("f_sid"))
+    print("")
+    print(pal.header("通道就绪状态"))
+    print(f"方案 A (BG3 HTTP executeSubscription): {pal.ok('就绪') if plan_a_ready else pal.warn('需有效登录 Cookie 与 XSRF')}")
+    print(f"方案 B (BG3 WebChannel /v1/executeGraphqlStream): {pal.ok('就绪') if plan_b_ready else pal.warn('需有效登录 Cookie 与 SAPISIDHASH')}")
+    print(f"控制面 (batchexecute MaZiqc): {pal.ok('就绪') if ctrl_ready else pal.warn('需有效登录 Cookie 与 SNlM0e')}")
+
+    if isinstance(models, list) and models:
+        print("")
+        print(pal.header(f"当前账号实时可用模型 (otAQ7b, 共 {len(models)} 个)"))
+        for item in models:
+            disp = model_display_name_from_record(item)
+            aliases = model_short_aliases(item)
+            alias_str = f"  [-m {' / '.join(aliases)}]" if aliases else ""
+            cat_tag = f" | {item['mode_category']}" if item.get("mode_category") else ""
+            print(f"  - {pal.model(disp)} ({item.get('id', '')}{cat_tag}){pal.meta(alias_str)}")
+
+    print("")
+    print(pal.header("当前账号实时灰度位 (TSDtV.flags)"))
+    for fid, label in FLAG_LABELS.items():
+        print(f"  {fid} ({label}): {flags.get(fid, '(未下发)')}")
+
+    print("")
+    print(pal.meta(f"已写入缓存: {STATE_FILE} (0600)"))
+    print(pal.meta(f"已写入环境: {ENV_FILE} (0600)"))
+    if logged_in:
+        print(pal.ok('现在可以直接对话，例如: agx chat "你好，介绍一下你能做什么"'))
+
+
+def build_identifiers(args: argparse.Namespace, state: dict[str, Any]) -> dict[str, str]:
+    """按 bg3_thread.js An() 规则构建续聊标识。"""
+    last = state.get("last_conversation", {}) if args.cont else {}
+    conv_id = args.conversation_id or last.get("conversationId", "")
+    req_id = args.parent_request_id or last.get("parentRequestId", "")
+    resp_id = args.parent_response_id or last.get("parentResponseId", "")
+
+    if not conv_id:
+        if args.cont:
+            print("[提示] 本地尚无上次会话记录，本次将开启新会话。", flush=True)
+        return {}
+    if req_id and resp_id:
+        return {
+            "conversationId": conv_id,
+            "parentRequestId": req_id,
+            "parentResponseId": resp_id,
+        }
+    return {"conversationId": conv_id}
+
+
+def build_graphql_payloads(
+    prompt: str,
+    turn_id: str,
+    args: argparse.Namespace,
+    state: dict[str, Any],
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+    """构造方案 A 与方案 B 共享的 request、variables 与解析后的模型/effort 元数据。"""
+    defaults = get_effective_defaults(state)
+    model_arg = args.model if args.model is not None else defaults["model"]
+    mode_id_arg = args.mode_id if args.mode_id is not None else defaults["mode_id"]
+    effort_arg = args.effort if args.effort is not None else defaults["effort"]
+    feature_key = args.feature_mode if args.feature_mode is not None else defaults["feature_mode"]
+    routing_variant_id = (
+        args.routing_variant_id
+        if args.routing_variant_id is not None
+        else defaults["routing_variant_id"]
+    )
+
+    # 若单次对话显式指定了 -m/--model（无论是类别别名、标题还是新的 16 位 modeId）且未同时传 --mode-id，
+    # 必须忽略默认配置里保存的旧 mode_id，避免旧 mode_id 覆盖用户本次显式选择的模型。
+    if args.model is not None and args.mode_id is None:
+        mode_id_arg = ""
+
+    mode_cat_enum, mode_cat_num, mode_id = resolve_model_spec(model_arg, mode_id_arg, state)
+    eff_effort_arg = (
+        pick_best_account_model(state)[1]
+        if str(effort_arg or "").strip().lower() in ("auto-best", "best")
+        else effort_arg
+    )
+    thinking_enum, thinking_num = resolve_effort_spec(eff_effort_arg)
+    norm_feature_key = _normalize_feature_mode_key(feature_key, state)
+    if norm_feature_key not in FEATURE_MODE_MAP:
+        norm_feature_key = "remy" if bool(state.get("agent_supported", True)) else "chat"
+    feature_enum = FEATURE_MODE_MAP[norm_feature_key]
+    is_agent_chat = bool(feature_enum)
+
+    identifiers = build_identifiers(args, state)
+    req_obj: dict[str, Any] = {
+        "query": {"text": prompt, "isZeroStatePrompt": False},
+        "enableTokenStreaming": True,
+        "disableQuiz": False,
+        "clientCapabilities": ["AST", "MULTI_MODE_PICKER"],
+        "isAgentChat": is_agent_chat,
+        "clientTurnId": turn_id,
+        "identifiers": identifiers,
+    }
+    if feature_enum:
+        req_obj["userSelectedFeatureMode"] = feature_enum
+    if mode_id:
+        req_obj["requestedModeId"] = mode_id
+    if mode_cat_enum and mode_cat_enum != "MODE_CATEGORY_UNSPECIFIED":
+        req_obj["requestedModeCategory"] = mode_cat_enum
+    if thinking_enum and thinking_enum != "THINKING_LEVEL_UNSPECIFIED":
+        req_obj["requestedThinkingLevel"] = thinking_enum
+    if args.dm:
+        req_obj["isAgentDirectMessage"] = True
+
+    variables = {
+        "input": {"request": req_obj, "clientTurnId": turn_id},
+        "turnConnections": [],
+        "sidebarConnections": [],
+        "isAgentDirectMessage": bool(args.dm),
+    }
+    meta = {
+        "mode_cat_enum": mode_cat_enum,
+        "mode_cat_num": mode_cat_num,
+        "mode_id": mode_id,
+        "model_display": format_model_display(mode_cat_enum, mode_id, state),
+        "effort_input": eff_effort_arg,
+        "thinking_enum": thinking_enum,
+        "thinking_num": thinking_num,
+        "routing_variant_id": routing_variant_id,
+        "feature_enum": feature_enum or "STANDARD_WEB_CHAT",
+    }
+    return req_obj, variables, meta
+
+
+def print_effective_chat_meta(
+    transport_mode: str,
+    meta: dict[str, Any],
+    palette: AnsiPalette | None = None,
+) -> None:
+    """输出当前请求实际注入的真实模型名称、思考强度与通道参数。"""
+    pal = palette or AnsiPalette("auto")
+    model_name = str(meta.get("model_display") or meta.get("mode_cat_enum") or "(未指定)")
+    id_part = f" [{meta['mode_id']}]" if meta.get("mode_id") else ""
+    effort_short = str(meta.get("effort_input") or "auto")
+    effort_enum = str(meta.get("thinking_enum") or "THINKING_LEVEL_UNSPECIFIED")
+    effort_desc = f"{effort_short} ({effort_enum.removeprefix('THINKING_LEVEL_')})"
+    print(
+        f"{pal.meta('生效配置:')} 模型={pal.model(model_name)}{pal.meta(id_part)} "
+        f"{pal.meta('|')} effort={effort_desc} "
+        f"{pal.meta('|')} 通道={transport_mode} "
+        f"{pal.meta('|')} Agent={meta['feature_enum']}",
+        flush=True,
+    )
+
+
+class GraphQLArrayStreamParser:
+    """对齐 bg3_mountIsland.js Bs 的增量流式 GraphQL JSON 数组解析器。"""
+
+    def __init__(self) -> None:
+        self.started = False
+        self.done = False
+        self.prefix = ""
+        self.item_chars: list[str] = []
+        self.depth = 0
+        self.in_string = False
+        self.escaped = False
+
+    def push(self, chunk: str) -> list[dict[str, Any]]:
+        if not chunk or self.done:
+            return []
+        data = chunk
+        if not self.started:
+            self.prefix += data
+            stripped = strip_xssi_prefix(self.prefix)
+            idx_arr = stripped.find("[")
+            idx_obj = stripped.find("{")
+            if idx_arr == -1 and idx_obj == -1:
+                return []
+            if idx_arr != -1 and (idx_obj == -1 or idx_arr < idx_obj):
+                data = stripped[idx_arr + 1 :]
+            else:
+                data = stripped[idx_obj:]
+            self.prefix = ""
+            self.started = True
+
+        emitted: list[dict[str, Any]] = []
+        for ch in data:
+            if self.done:
+                break
+            if self.depth > 0:
+                self.item_chars.append(ch)
+                if self.in_string:
+                    if self.escaped:
+                        self.escaped = False
+                    elif ch == "\\":
+                        self.escaped = True
+                    elif ch == '"':
+                        self.in_string = False
+                    continue
+                if ch == '"':
+                    self.in_string = True
+                    continue
+                if ch in "{[":
+                    self.depth += 1
+                    continue
+                if ch in "}]":
+                    self.depth -= 1
+                    if self.depth == 0:
+                        raw_item = "".join(self.item_chars)
+                        self.item_chars.clear()
+                        try:
+                            parsed = json.loads(raw_item)
+                        except json.JSONDecodeError:
+                            continue
+                        if isinstance(parsed, dict):
+                            emitted.append(parsed)
+                continue
+
+            if ch in " \t\r\n,":
+                continue
+            if ch == "]":
+                self.done = True
+                break
+            if ch == "{":
+                self.item_chars = [ch]
+                self.depth = 1
+                self.in_string = False
+                self.escaped = False
+        return emitted
+
+
+def decode_json_stream_items(raw_text: str) -> list[dict[str, Any]]:
+    """兼容解析单数组 [{...}]、多块 JSON 对象流及逐项逗号分隔流。"""
+    parser = GraphQLArrayStreamParser()
+    items = parser.push(raw_text)
+    if items:
+        return items
+
+    text = strip_xssi_prefix(raw_text).strip()
+    if not text:
+        return []
+    decoder = json.JSONDecoder()
+    out: list[dict[str, Any]] = []
+    idx = 0
+    length = len(text)
+    while idx < length:
+        while idx < length and text[idx] in " \t\r\n,[":
+            idx += 1
+        if idx >= length or text[idx] == "]":
+            break
+        try:
+            obj, end_idx = decoder.raw_decode(text, idx)
+        except json.JSONDecodeError:
+            break
+        idx = end_idx
+        if isinstance(obj, list):
+            out.extend(x for x in obj if isinstance(x, dict))
+        elif isinstance(obj, dict):
+            out.append(obj)
+    return out
+
+
+def _extract_ast_text(node: Any, parts: list[str], top_level: bool = False) -> None:
+    """从 selectedParsedResponse.constrainedChildren 递归拼接正文文本，兼容 DisplayText 与 contents。"""
+    skip_keys = {
+        "__typename",
+        "id",
+        "sourceItemId",
+        "conversationId",
+        "requestId",
+        "responseId",
+        "clientTurnId",
+        "draftId",
+        "resumeToken",
+        "language",
+        "mimeType",
+        "url",
+        "uri",
+        "href",
+    }
+    if isinstance(node, dict):
+        for direct_key in ("markdownResponse", "markdown", "displayText", "code"):
+            val = node.get(direct_key)
+            if isinstance(val, str) and val:
+                parts.append(val)
+                return
+        text_val = node.get("text")
+        if isinstance(text_val, str) and text_val:
+            parts.append(text_val)
+            return
+        if isinstance(text_val, (dict, list)):
+            _extract_ast_text(text_val, parts, top_level=False)
+            return
+        for key, val in node.items():
+            if key in skip_keys:
+                continue
+            if isinstance(val, (dict, list)):
+                _extract_ast_text(val, parts, top_level=False)
+    elif isinstance(node, list):
+        for item in node:
+            before = len(parts)
+            _extract_ast_text(item, parts, top_level=False)
+            if top_level and len(parts) > before and parts[-1] and not parts[-1].endswith("\n"):
+                parts.append("\n")
+
+
+def _extract_thought_texts(
+    node: Any,
+    out: list[str],
+    headers: list[str] | None = None,
+) -> None:
+    """从 thoughts / thinkingState / thoughtSteps / remyModelThoughtSummary 提取思考标题与思考正文。"""
+    if isinstance(node, str):
+        s = node.strip()
+        if s and s not in out:
+            out.append(s)
+        return
+    if isinstance(node, dict):
+        for hkey in ("thoughtHeader", "thoughtToolHeader", "toolThoughtHeader", "header", "title"):
+            hval = node.get(hkey)
+            if isinstance(hval, str):
+                hs = hval.strip()
+                if hs:
+                    if headers is not None and hs not in headers:
+                        headers.append(hs)
+                    if hs not in out:
+                        out.append(hs)
+        for bkey in (
+            "thoughtBody",
+            "thoughtSnippet",
+            "markdownResponse",
+            "markdown",
+            "summary",
+            "modelThoughtSummary",
+            "displayText",
+            "text",
+        ):
+            bval = node.get(bkey)
+            if isinstance(bval, str):
+                bs = bval.strip()
+                if bs and bs not in out:
+                    out.append(bs)
+            elif isinstance(bval, (dict, list)):
+                _extract_thought_texts(bval, out, headers)
+        for key, val in node.items():
+            if key in (
+                "__typename",
+                "id",
+                "statusUpdateResponses",
+                "toolIconUrl",
+                "thoughtHeader",
+                "thoughtToolHeader",
+                "toolThoughtHeader",
+                "header",
+                "title",
+                "thoughtBody",
+                "thoughtSnippet",
+                "markdownResponse",
+                "markdown",
+                "summary",
+                "modelThoughtSummary",
+                "displayText",
+                "text",
+            ):
+                continue
+            if isinstance(val, (dict, list)):
+                _extract_thought_texts(val, out, headers)
+    elif isinstance(node, list):
+        for item in node:
+            _extract_thought_texts(item, out, headers)
+
+
+def _extract_status_texts(node: Any, out: list[str]) -> None:
+    """从 statusUpdateResponses 中提取可读的 Agent 执行状态提示。"""
+    if isinstance(node, dict):
+        for key in ("displayMessage", "statusMessage", "toolName", "message", "text", "title", "label", "summary"):
+            val = node.get(key)
+            if isinstance(val, str):
+                s = val.strip()
+                if s and s not in out:
+                    out.append(s)
+        for key, val in node.items():
+            if key in ("__typename", "id", "emoji", "remyModelThoughtSummary", "modelThoughtSummary"):
+                continue
+            if isinstance(val, (dict, list)):
+                _extract_status_texts(val, out)
+    elif isinstance(node, list):
+        for item in node:
+            _extract_status_texts(item, out)
+
+
+def _pick_selected_model_response(resp: dict[str, Any]) -> dict[str, Any] | None:
+    """对齐 bg3_thread.js Dn()：按 selectedResponseId 选择目标 modelResponse，缺省取首项。"""
+    mr_list = resp.get("modelResponses")
+    if not isinstance(mr_list, list) or not mr_list:
+        return None
+    selected_id = resp.get("selectedResponseId")
+    if isinstance(selected_id, str) and selected_id:
+        for item in mr_list:
+            if isinstance(item, dict) and item.get("responseId") == selected_id:
+                return item
+    for item in mr_list:
+        if isinstance(item, dict):
+            return item
+    return None
+
+
+def extract_frame_snapshot(item: dict[str, Any]) -> dict[str, Any]:
+    """从单条 GraphQL 响应帧中提取阶段、错误、续聊坐标、模型归属、正文、思考与状态。"""
+    snap: dict[str, Any] = {
+        "phase": "",
+        "errors": [],
+        "conversationId": "",
+        "requestId": "",
+        "responseId": "",
+        "modelAttributionName": "",
+        "resolvedModeCategory": "",
+        "text": "",
+        "thoughts": [],
+        "thought_headers": [],
+        "status_updates": [],
+    }
+    top_errors = item.get("errors")
+    if isinstance(top_errors, list):
+        for err in top_errors:
+            if isinstance(err, dict):
+                snap["errors"].append(err)
+            elif isinstance(err, str) and err.strip():
+                snap["errors"].append({"message": err.strip()})
+
+    top_error = item.get("error")
+    if isinstance(top_error, dict):
+        snap["errors"].append(top_error)
+    elif isinstance(top_error, str) and top_error.strip():
+        snap["errors"].append({"message": top_error.strip()})
+
+    data = item.get("data")
+    if not isinstance(data, dict):
+        return snap
+    gen = data.get("generate")
+    if not isinstance(gen, dict):
+        return snap
+
+    phase = gen.get("phase")
+    if isinstance(phase, str) and phase:
+        snap["phase"] = phase
+
+    gen_err = gen.get("error")
+    if isinstance(gen_err, dict):
+        snap["errors"].append(gen_err)
+
+    if isinstance(gen.get("conversationId"), str) and gen["conversationId"]:
+        snap["conversationId"] = gen["conversationId"]
+    if isinstance(gen.get("requestId"), str) and gen["requestId"]:
+        snap["requestId"] = gen["requestId"]
+
+    conv = gen.get("conversation")
+    if isinstance(conv, dict):
+        cid = conv.get("conversationId") or conv.get("id")
+        if isinstance(cid, str) and cid and not snap["conversationId"]:
+            snap["conversationId"] = cid
+
+    turn = gen.get("turn")
+    if not isinstance(turn, dict):
+        return snap
+
+    cti = turn.get("currentTurnIdentifiers")
+    if isinstance(cti, dict):
+        if isinstance(cti.get("conversationId"), str) and cti["conversationId"]:
+            snap["conversationId"] = cti["conversationId"]
+        if isinstance(cti.get("requestId"), str) and cti["requestId"]:
+            snap["requestId"] = cti["requestId"]
+        if isinstance(cti.get("responseId"), str) and cti["responseId"]:
+            snap["responseId"] = cti["responseId"]
+
+    if isinstance(turn.get("conversationId"), str) and turn["conversationId"] and not snap["conversationId"]:
+        snap["conversationId"] = turn["conversationId"]
+    if isinstance(turn.get("requestId"), str) and turn["requestId"] and not snap["requestId"]:
+        snap["requestId"] = turn["requestId"]
+    if isinstance(turn.get("responseId"), str) and turn["responseId"] and not snap["responseId"]:
+        snap["responseId"] = turn["responseId"]
+
+    resp = turn.get("response") if isinstance(turn.get("response"), dict) else turn
+    if not isinstance(resp, dict):
+        return snap
+
+    if isinstance(resp.get("selectedResponseId"), str) and resp["selectedResponseId"]:
+        snap["responseId"] = resp["selectedResponseId"]
+    elif isinstance(resp.get("responseId"), str) and resp["responseId"] and not snap["responseId"]:
+        snap["responseId"] = resp["responseId"]
+
+    for key in ("modelAttributionName",):
+        if isinstance(resp.get(key), str) and resp[key].strip():
+            snap["modelAttributionName"] = resp[key].strip()
+    if isinstance(resp.get("resolvedModeCategory"), str) and resp["resolvedModeCategory"].strip():
+        snap["resolvedModeCategory"] = resp["resolvedModeCategory"].strip()
+
+    chosen = _pick_selected_model_response(resp)
+    if chosen is not None:
+        if isinstance(chosen.get("responseId"), str) and chosen["responseId"] and not snap["responseId"]:
+            snap["responseId"] = chosen["responseId"]
+        if isinstance(chosen.get("modelAttributionName"), str) and chosen["modelAttributionName"].strip():
+            snap["modelAttributionName"] = chosen["modelAttributionName"].strip()
+        if isinstance(chosen.get("resolvedModeCategory"), str) and chosen["resolvedModeCategory"].strip():
+            snap["resolvedModeCategory"] = chosen["resolvedModeCategory"].strip()
+
+        md_resp = chosen.get("markdownResponse")
+        if isinstance(md_resp, str) and md_resp.strip():
+            snap["text"] = md_resp
+        else:
+            tr = chosen.get("textResponse")
+            if isinstance(tr, dict) and isinstance(tr.get("text"), str) and tr["text"].strip():
+                snap["text"] = tr["text"]
+            elif isinstance(tr, str) and tr.strip():
+                snap["text"] = tr
+
+        for tkey in ("thinkingState", "thoughtSteps", "thoughtBlocks", "thoughts", "structuredThought", "structuredThoughtSteps"):
+            if chosen.get(tkey):
+                _extract_thought_texts(chosen[tkey], snap["thoughts"], snap["thought_headers"])
+
+    for tkey in ("thinkingState", "thoughtSteps", "thoughtBlocks"):
+        if resp.get(tkey):
+            _extract_thought_texts(resp[tkey], snap["thoughts"], snap["thought_headers"])
+
+    if not snap["text"]:
+        spr = resp.get("selectedParsedResponse")
+        if isinstance(spr, dict) and isinstance(spr.get("constrainedChildren"), list):
+            ast_parts: list[str] = []
+            _extract_ast_text(spr["constrainedChildren"], ast_parts, top_level=True)
+            joined_ast = "".join(ast_parts).strip()
+            if joined_ast:
+                snap["text"] = joined_ast
+
+    status_list = resp.get("statusUpdateResponses")
+    if isinstance(status_list, list):
+        for su in status_list:
+            if not isinstance(su, dict):
+                continue
+            remy_state = su.get("remyProcessingState")
+            if isinstance(remy_state, dict):
+                if remy_state.get("remyModelThoughtSummary"):
+                    _extract_thought_texts(remy_state["remyModelThoughtSummary"], snap["thoughts"], snap["thought_headers"])
+                if isinstance(remy_state.get("modelThoughtSummary"), str):
+                    _extract_thought_texts(remy_state["modelThoughtSummary"], snap["thoughts"], snap["thought_headers"])
+            _extract_status_texts(su, snap["status_updates"])
+
+    return snap
+
+
+_TOKEN_SCAN_RE = re.compile(
+    r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uac00-\ud7af]"
+    r"|[A-Za-z]+"
+    r"|[0-9]+"
+    r"|\n[ \t]*"
+    r"|[^\s\w]",
+)
+
+
+def estimate_gemini_tokens(text: str) -> int:
+    """零依赖估算 Gemini SentencePiece 256k 词表下的 Token 数量（兼顾中英日韩、代码与数学符号）。"""
+    if not text:
+        return 0
+    total = 0.0
+    for m in _TOKEN_SCAN_RE.finditer(text):
+        tok = m.group(0)
+        c0 = ord(tok[0])
+        if c0 >= 0x3040:
+            total += 0.68
+        elif (65 <= c0 <= 90) or (97 <= c0 <= 122):
+            ln = len(tok)
+            total += 1.0 if ln <= 4 else (1.0 + (ln - 4) / 4.2)
+        elif 48 <= c0 <= 57:
+            total += max(1, (len(tok) + 2) // 3)
+        elif c0 == 10:
+            total += 0.5
+        else:
+            total += 0.65
+    return max(1, int(round(total)))
+
+
+def format_token_count_short(count: int) -> str:
+    """将 Token 数格式化为紧凑字符串（如 642 或 1.3K）。"""
+    n = max(0, int(count or 0))
+    if n >= 10000:
+        return f"{n / 1000.0:.1f}K"
+    if n >= 1000:
+        return f"{n / 1000.0:.2f}K".rstrip("0").rstrip(".") + "K" if False else f"{n / 1000.0:.1f}K"
+    return str(n)
+
+
+class StreamSpeedTracker:
+    """毫秒级流式 Token 生成与自回归解码测速器（剥离末尾沙盒收尾空转与 TCP 粘包假峰值）。"""
+
+    MIN_PEAK_WINDOW_SEC = 0.45
+    SLIDING_WINDOW_SEC = 2.0
+
+    def __init__(self, start_ts: float | None = None) -> None:
+        self.start_ts: float = start_ts if start_ts is not None else time.monotonic()
+        self.routed_ts: float | None = None
+        self.first_thought_ts: float | None = None
+        self.first_text_ts: float | None = None
+        self.last_text_growth_ts: float | None = None
+        self.first_text_tokens: int = 0
+        self.output_tokens: int = 0
+        self.output_chars: int = 0
+        self.visible_thought_tokens: int = 0
+        self._last_text_len: int = 0
+        self._last_thought_chars: int = 0
+        self._samples: list[tuple[float, int]] = []
+        self.live_tps: float = 0.0
+        self.peak_tps: float = 0.0
+
+    def observe_snapshot(self, snap: dict[str, Any], now: float | None = None) -> None:
+        ts = now if now is not None else time.monotonic()
+        if self.routed_ts is None:
+            self.routed_ts = ts
+
+        thoughts = snap.get("thoughts") or []
+        if thoughts:
+            if self.first_thought_ts is None:
+                self.first_thought_ts = ts
+            joined_th = "\n".join(str(x) for x in thoughts if x)
+            if len(joined_th) > self._last_thought_chars:
+                self._last_thought_chars = len(joined_th)
+                self.visible_thought_tokens = estimate_gemini_tokens(joined_th)
+
+        txt = str(snap.get("text") or "")
+        if txt and len(txt) > self._last_text_len:
+            self._last_text_len = len(txt)
+            self.output_chars = len(txt)
+            cur_toks = estimate_gemini_tokens(txt)
+            if cur_toks < self.output_tokens:
+                cur_toks = self.output_tokens
+            self.output_tokens = cur_toks
+            self.last_text_growth_ts = ts
+            if self.first_text_ts is None:
+                self.first_text_ts = ts
+                self.first_text_tokens = cur_toks
+                self._samples = [(ts, cur_toks)]
+            else:
+                # 合并 20ms 内的同一 TCP 分块粘包帧，消除除零飙高假峰值
+                if self._samples and (ts - self._samples[-1][0]) < 0.02:
+                    self._samples[-1] = (self._samples[-1][0], cur_toks)
+                else:
+                    self._samples.append((ts, cur_toks))
+                cutoff = ts - self.SLIDING_WINDOW_SEC
+                while len(self._samples) > 2 and self._samples[0][0] < cutoff:
+                    self._samples.pop(0)
+
+                base_ts, base_tok = self._samples[0]
+                win_dt = ts - base_ts
+                delta_tok = cur_toks - base_tok
+                if win_dt >= self.MIN_PEAK_WINDOW_SEC and delta_tok > 0:
+                    rate = delta_tok / win_dt
+                    self.live_tps = rate
+                    if rate > self.peak_tps:
+                        self.peak_tps = rate
+                elif (ts - self.first_text_ts) >= 0.12 and (cur_toks > self.first_text_tokens):
+                    self.live_tps = (cur_toks - self.first_text_tokens) / (ts - self.first_text_ts)
+
+    def finalize_with_text(self, final_text: str) -> None:
+        if final_text and len(final_text) > self._last_text_len:
+            now = time.monotonic()
+            self._last_text_len = len(final_text)
+            self.output_chars = len(final_text)
+            self.output_tokens = max(self.output_tokens, estimate_gemini_tokens(final_text))
+            if self.first_text_ts is None:
+                self.first_text_ts = now
+                self.first_text_tokens = self.output_tokens
+            self.last_text_growth_ts = now
+
+    def snapshot(self, *, finished: bool = False, end_ts: float | None = None) -> dict[str, Any]:
+        now = end_ts if end_ts is not None else time.monotonic()
+        total_s = max(0.001, now - self.start_ts)
+        ttfr_s = round(max(0.0, self.routed_ts - self.start_ts), 2) if self.routed_ts is not None else None
+        ttft_s = round(max(0.0, self.first_text_ts - self.start_ts), 2) if self.first_text_ts is not None else None
+        think_anchor = self.routed_ts if self.routed_ts is not None else self.start_ts
+        if self.first_text_ts is not None:
+            thinking_s = max(0.0, self.first_text_ts - think_anchor)
+        elif self.first_thought_ts is not None:
+            thinking_s = max(0.0, now - think_anchor)
+        else:
+            thinking_s = 0.0
+
+        decode_span = 0.0
+        decode_tps = 0.0
+        if self.first_text_ts is not None and self.last_text_growth_ts is not None:
+            decode_span = max(0.0, self.last_text_growth_ts - self.first_text_ts)
+            delta_tok = max(0, self.output_tokens - self.first_text_tokens)
+            if decode_span >= 0.12 and delta_tok >= 2:
+                decode_tps = round(delta_tok / decode_span, 1)
+
+        live_tps = round(self.live_tps, 1) if self.live_tps > 0 else decode_tps
+        if not finished and self.last_text_growth_ts is not None and (now - self.last_text_growth_ts) > 2.5:
+            live_tps = decode_tps
+        peak_tps = round(max(self.peak_tps, decode_tps), 1) if (self.peak_tps > 0 or decode_tps > 0) else 0.0
+        e2e_tps = round(self.output_tokens / total_s, 1) if self.output_tokens > 0 else 0.0
+
+        ref_tps = decode_tps if decode_tps >= 25.0 else 125.0
+        est_hidden_thought_tok = (
+            max(self.visible_thought_tokens, int(round(thinking_s * ref_tps)))
+            if (self.first_thought_ts is not None and thinking_s >= 1.0)
+            else self.visible_thought_tokens
+        )
+
+        return {
+            "output_tokens_est": self.output_tokens,
+            "output_chars": self.output_chars,
+            "visible_thought_tokens_est": self.visible_thought_tokens,
+            "hidden_thought_tokens_est": est_hidden_thought_tok,
+            "live_tokens_per_sec": live_tps,
+            "decode_tokens_per_sec": decode_tps,
+            "peak_tokens_per_sec": peak_tps,
+            "e2e_tokens_per_sec": e2e_tps,
+            "ttfr_seconds": ttfr_s,
+            "ttft_seconds": ttft_s,
+            "thinking_seconds": round(thinking_s, 2),
+            "decode_window_seconds": round(decode_span, 2),
+            "total_seconds": round(total_s, 2),
+        }
+
+
+def format_telemetry_badges(tel: dict[str, Any] | None) -> list[str]:
+    """将单轮遥测快照格式化为紧凑底栏徽标列表（无冗余解释小字）。"""
+    if not isinstance(tel, dict):
+        return []
+    out_tok = int(tel.get("output_tokens_est") or 0)
+    if out_tok <= 0:
+        return []
+    badges: list[str] = [f"出 {format_token_count_short(out_tok)} tok"]
+    dec_tps = float(tel.get("decode_tokens_per_sec") or 0.0)
+    peak_tps = float(tel.get("peak_tokens_per_sec") or 0.0)
+    e2e_tps = float(tel.get("e2e_tokens_per_sec") or 0.0)
+    ttft_s = tel.get("ttft_seconds")
+    if dec_tps > 0:
+        if peak_tps > dec_tps * 1.08:
+            badges.append(f"解码 {dec_tps:.1f} t/s (峰值 {peak_tps:.0f})")
+        else:
+            badges.append(f"解码 {dec_tps:.1f} t/s")
+    if e2e_tps > 0:
+        badges.append(f"端到端 {e2e_tps:.1f} t/s")
+    if isinstance(ttft_s, (int, float)) and float(ttft_s) >= 1.0:
+        badges.append(f"首字 {float(ttft_s):.1f}s")
+    return badges
+
+
+def format_error_code(err: dict[str, Any]) -> str:
+    """规范提取并格式化 GraphQL / BardErrorInfo / Google API 单数 error 错误码（去除 1061.0 尾零）。"""
+    code: Any = err.get("code")
+    if code is None and isinstance(err.get("details"), list):
+        for detail in err["details"]:
+            if not isinstance(detail, dict):
+                continue
+            meta = detail.get("metadata")
+            if isinstance(meta, dict) and meta.get("bard_error_code"):
+                code = meta["bard_error_code"]
+                break
+            if detail.get("code") is not None:
+                code = detail["code"]
+                break
+    ext = err.get("extensions")
+    if code is None and isinstance(ext, dict):
+        status = ext.get("status")
+        if isinstance(status, dict):
+            details = status.get("details")
+            if isinstance(details, list):
+                for detail in details:
+                    if not isinstance(detail, dict):
+                        continue
+                    meta = detail.get("metadata")
+                    if isinstance(meta, dict) and meta.get("bard_error_code"):
+                        code = meta["bard_error_code"]
+                        break
+                    if detail.get("code") is not None:
+                        code = detail["code"]
+                        break
+            if code is None:
+                code = status.get("code") or status.get("status")
+        if code is None:
+            code = ext.get("code")
+    if code is None and err.get("status"):
+        code = err.get("status")
+
+    if isinstance(code, float) and code.is_integer():
+        return str(int(code))
+    if code is None:
+        return "UNKNOWN"
+    return str(code)
+
+
+def error_hint_for_code(code_str: str) -> str:
+    """针对常见服务端错误码给出中文排障建议。"""
+    if code_str in ("1061", "7", "16", "401", "403", "UNAUTHENTICATED", "PERMISSION_DENIED"):
+        return "（提示：当前未登录、Cookie 已失效或该账号无权限，请重新运行 `agx login`）"
+    if code_str in ("429", "8", "1030", "1037", "1087", "RESOURCE_EXHAUSTED"):
+        return "（提示：触发额度/频控限制，可稍后重试或切换 `-m fast`）"
+    return ""
+
+
+def summarize_graphql_items(
+    items: list[dict[str, Any]],
+    state: dict[str, Any],
+    persist_conversation: bool = True,
+) -> dict[str, Any]:
+    """汇总 GraphQL 订阅返回的阶段、错误、对话 ID、模型归属、状态更新、思考与正文。"""
+    phases: list[str] = []
+    errors: list[dict[str, Any]] = []
+    conv_id = ""
+    req_id = ""
+    resp_id = ""
+    model_attr_name = ""
+    resolved_mode_cat = ""
+    latest_text = ""
+    thoughts: list[str] = []
+    thought_headers: list[str] = []
+    status_updates: list[str] = []
+
+    for item in items:
+        snap = extract_frame_snapshot(item)
+        if snap["phase"] and (not phases or phases[-1] != snap["phase"]):
+            phases.append(snap["phase"])
+        errors.extend(snap["errors"])
+        if snap["conversationId"]:
+            conv_id = snap["conversationId"]
+        if snap["requestId"]:
+            req_id = snap["requestId"]
+        if snap["responseId"]:
+            resp_id = snap["responseId"]
+        if snap["modelAttributionName"]:
+            model_attr_name = snap["modelAttributionName"]
+        if snap["resolvedModeCategory"]:
+            resolved_mode_cat = snap["resolvedModeCategory"]
+        if snap["text"]:
+            if len(snap["text"]) >= len(latest_text) or snap["phase"] in TERMINAL_PHASES:
+                latest_text = snap["text"]
+        for t in snap["thoughts"]:
+            if t not in thoughts:
+                thoughts.append(t)
+        for h in snap["thought_headers"]:
+            if h not in thought_headers:
+                thought_headers.append(h)
+        for s in snap["status_updates"]:
+            if s not in status_updates:
+                status_updates.append(s)
+
+    if conv_id and persist_conversation:
+        with _state_flock():
+            disk_state = load_state()
+            base_st = disk_state if disk_state else state
+            prev_last = base_st.get("last_conversation", {}) if isinstance(base_st.get("last_conversation"), dict) else {}
+            same_conv = prev_last.get("conversationId") == conv_id
+            if not (same_conv and not req_id and not resp_id and not latest_text and errors):
+                last_conv: dict[str, str] = {"conversationId": conv_id}
+                if req_id:
+                    last_conv["parentRequestId"] = req_id
+                elif same_conv and prev_last.get("parentRequestId"):
+                    last_conv["parentRequestId"] = str(prev_last["parentRequestId"])
+                if resp_id:
+                    last_conv["parentResponseId"] = resp_id
+                elif same_conv and prev_last.get("parentResponseId"):
+                    last_conv["parentResponseId"] = str(prev_last["parentResponseId"])
+                state["last_conversation"] = last_conv
+                base_st["last_conversation"] = last_conv
+                save_state(base_st)
+
+    return {
+        "phases": phases,
+        "errors": errors,
+        "conversationId": conv_id,
+        "requestId": req_id,
+        "responseId": resp_id,
+        "modelAttributionName": model_attr_name,
+        "resolvedModeCategory": resolved_mode_cat,
+        "text": latest_text,
+        "texts": [latest_text] if latest_text else [],
+        "thoughts": thoughts,
+        "thought_headers": thought_headers,
+        "status_updates": status_updates,
+    }
+
+
+def _common_prefix_len(a: str, b: str) -> int:
+    limit = min(len(a), len(b))
+    idx = 0
+    while idx < limit and a[idx] == b[idx]:
+        idx += 1
+    return idx
+
+
+def _has_open_inline_markdown(text: str) -> bool:
+    """判断当前尚未刷出的片段是否包含未闭合的行内 Markdown 符号，防止半截闪烁。"""
+    if text.count("**") % 2 != 0:
+        return True
+    if text.count("__") % 2 != 0:
+        return True
+    if text.count("`") % 2 != 0:
+        return True
+    # 排除 ** 后的单 * 计数
+    single_stars = text.replace("**", "")
+    if single_stars.count("*") % 2 != 0:
+        return True
+    last_lbracket = text.rfind("[")
+    last_rbracket = text.rfind("]")
+    if last_lbracket > last_rbracket:
+        return True
+    if "](" in text[max(0, last_rbracket) :]:
+        if text.rfind(")") < text.rfind("]("):
+            return True
+    return False
+
+
+class LiveStreamPrinter:
+    """低延迟流式渲染器：支持经典模式与 Claude Code 风格实时思考流、Spinner 与智能去 Markdown。"""
+
+    SPINNER_FRAMES = ("✻", "✳", "✶", "✢", "·", "✢", "✶", "✳")
+
+    def __init__(
+        self,
+        enabled: bool,
+        palette: AnsiPalette | None = None,
+        markdown_mode: str = "auto",
+        prompt: str = "",
+        show_thoughts: bool = False,
+        ui_style: str = "classic",
+        thinking_mode: str = "",
+        model_label: str = "",
+        effort_label: str = "",
+        spinner_enabled: bool | None = None,
+    ) -> None:
+        self.enabled = enabled
+        self.palette = palette or AnsiPalette("auto")
+        self.markdown_mode = markdown_mode
+        self.prompt = prompt
+        self.ui_style = ui_style if ui_style in ("classic", "interactive") else "classic"
+        if self.ui_style == "interactive":
+            self.thinking_mode = thinking_mode or ("expanded" if show_thoughts else "compact")
+            self.show_thoughts = self.thinking_mode == "expanded"
+        else:
+            self.thinking_mode = thinking_mode
+            self.show_thoughts = bool(show_thoughts)
+        self.model_label = model_label
+        self.effort_label = effort_label
+        self.spinner_enabled = (
+            bool(spinner_enabled)
+            if spinner_enabled is not None
+            else (self.ui_style == "interactive" and enabled and sys.stdout.isatty())
+        )
+
+        self.start_ts = time.monotonic()
+        self.speed_tracker = StreamSpeedTracker(self.start_ts)
+        self.thought_start_ts: float | None = None
+        self.thought_closed = False
+        self.thought_at_line_start = True
+        self._spinner_idx = 0
+        self._spinner_visible = False
+        self._last_spinner_ts = 0.0
+        self._latest_thought_header = ""
+        self._compact_thought_steps: list[str] = []
+
+        self.seen_statuses: set[str] = set()
+        self.seen_thought_headers: set[str] = set()
+        self.seen_thought_items: set[str] = set()
+        self.last_emitted_thought_item = ""
+        self.emitted_thought_text = ""
+        self.started_thoughts = False
+
+        self.raw_received = ""
+        self.pending_line = ""
+        self.deferred_lines: list[str] = []
+        self.in_code_block = False
+        self.line_flushed_partial = False
+        self.started_text = False
+        self.switched_to_raw = False
+        self.preserve_markdown = (
+            markdown_mode == "raw"
+            or (markdown_mode == "auto" and is_explicit_markdown_request(prompt))
+        )
+
+    @property
+    def emitted_text(self) -> str:
+        return self.raw_received
+
+    def _clear_spinner(self) -> None:
+        if self._spinner_visible:
+            sys.stdout.write("\r\033[2K")
+            sys.stdout.flush()
+            self._spinner_visible = False
+
+    def on_tick(self) -> None:
+        """交互模式下定时刷新单行 Claude Code 风格 Spinner（零锁单线程）。"""
+        if not self.enabled or not self.spinner_enabled or self.started_text:
+            return
+        if self.ui_style == "interactive" and self.thinking_mode == "expanded" and self.started_thoughts:
+            return
+        now = time.monotonic()
+        if self._spinner_visible and (now - self._last_spinner_ts) < 0.11:
+            return
+        self._last_spinner_ts = now
+        elapsed = max(0.0, now - (self.thought_start_ts or self.start_ts))
+        glyph = self.SPINNER_FRAMES[self._spinner_idx % len(self.SPINNER_FRAMES)]
+        self._spinner_idx += 1
+        if self.ui_style == "interactive" and self.thinking_mode == "off":
+            tail = f" Working… ({elapsed:.1f}s · Ctrl+C 中断)"
+        elif self._latest_thought_header:
+            hdr = self._latest_thought_header[:42] + ("..." if len(self._latest_thought_header) > 42 else "")
+            tail = f" Thinking: {hdr}… ({elapsed:.1f}s · Ctrl+C 中断)"
+        else:
+            tail = f" Thinking… ({elapsed:.1f}s · Ctrl+C 中断)"
+        rendered = (self.palette.accent(glyph) + self.palette.thought(tail)) if self.palette.enabled else f"{glyph}{tail}"
+        sys.stdout.write("\r\033[2K" + rendered)
+        sys.stdout.flush()
+        self._spinner_visible = True
+
+    def _start_expanded_thoughts_header(self) -> None:
+        if self.started_thoughts:
+            return
+        self._clear_spinner()
+        self.thought_start_ts = self.thought_start_ts or time.monotonic()
+        self.started_thoughts = True
+        self.thought_at_line_start = True
+        if self.ui_style == "interactive":
+            meta_parts = [p for p in (self.model_label, self.effort_label) if p]
+            hdr_suffix = f" ({' · '.join(meta_parts)})" if meta_parts else ""
+            print(
+                f"{self.palette.accent('∴')} {self.palette.thought_header('Thinking' + hdr_suffix)}",
+                flush=True,
+            )
+        else:
+            print(self.palette.thought("思考过程:"), flush=True)
+
+    def _close_thought_block(self) -> None:
+        self._clear_spinner()
+        if self.ui_style != "interactive" or not self.started_thoughts or self.thought_closed:
+            return
+        self.thought_closed = True
+        elapsed = max(0.0, time.monotonic() - (self.thought_start_ts or self.start_ts))
+        if self.thinking_mode == "expanded":
+            if not self.thought_at_line_start:
+                sys.stdout.write("\n")
+                self.thought_at_line_start = True
+            print(self.palette.rail(f"  └─ Thought for {elapsed:.1f}s"), flush=True)
+        elif self.thinking_mode == "compact":
+            steps_tail = " → ".join(self._compact_thought_steps[-3:])
+            if steps_tail:
+                info = f"Thought for {elapsed:.1f}s ({steps_tail} · Ctrl+O 展开思考)"
+            else:
+                info = f"Thought for {elapsed:.1f}s (Ctrl+O 展开思考)"
+            print(f"{self.palette.accent('  ∴')} {self.palette.thought(info)}", flush=True)
+
+    def _write_thought_fragment(self, text: str) -> None:
+        if self.ui_style == "interactive":
+            for chunk_line in text.splitlines(keepends=True):
+                if self.thought_at_line_start:
+                    sys.stdout.write(self.palette.rail("  │ "))
+                    self.thought_at_line_start = False
+                if chunk_line.endswith("\n"):
+                    body = chunk_line[:-1]
+                    if body:
+                        sys.stdout.write(self.palette.thought(body))
+                    sys.stdout.write("\n")
+                    self.thought_at_line_start = True
+                else:
+                    sys.stdout.write(self.palette.thought(chunk_line))
+            return
+
+        for chunk_line in text.splitlines(keepends=True):
+            if chunk_line.endswith("\n"):
+                sys.stdout.write(self.palette.thought(chunk_line[:-1]) + "\n")
+            else:
+                sys.stdout.write(self.palette.thought(chunk_line))
+
+    def _emit_thoughts_for_frame(self, snap: dict[str, Any]) -> None:
+        headers = list(snap["thought_headers"])
+        if not headers and snap["thoughts"]:
+            first_line = snap["thoughts"][0].splitlines()[0].strip()
+            if first_line:
+                headers = [first_line[:56] + ("..." if len(first_line) > 56 else "")]
+
+        header_changed = False
+        for hdr in headers:
+            self._latest_thought_header = hdr
+            if hdr not in self._compact_thought_steps:
+                self._compact_thought_steps.append(hdr)
+                header_changed = True
+
+        if self.ui_style == "interactive":
+            if self.thinking_mode == "off":
+                return
+            if self.thinking_mode == "compact":
+                if headers or snap["thoughts"]:
+                    self.thought_start_ts = self.thought_start_ts or time.monotonic()
+                    self.started_thoughts = True
+                for hdr in headers:
+                    if hdr not in self.seen_thought_headers:
+                        self.seen_thought_headers.add(hdr)
+                        if not self.spinner_enabled:
+                            print(
+                                f"{self.palette.accent('  ∴')} {self.palette.thought(f'Thinking: {hdr}')}",
+                                flush=True,
+                            )
+                if self._compact_thought_steps:
+                    self.emitted_thought_text = "\n".join(self._compact_thought_steps)
+                if self.spinner_enabled and header_changed:
+                    self._last_spinner_ts = 0.0
+                    self.on_tick()
+                return
+
+        if self.show_thoughts:
+            full_thought = "\n".join(snap["thoughts"])
+            if not full_thought:
+                return
+            if full_thought.startswith(self.emitted_thought_text):
+                delta = full_thought[len(self.emitted_thought_text) :]
+                if not delta:
+                    return
+                self._start_expanded_thoughts_header()
+                self._write_thought_fragment(delta)
+                sys.stdout.flush()
+                self.emitted_thought_text = full_thought
+                self.seen_thought_items.update(snap["thoughts"])
+                self.last_emitted_thought_item = snap["thoughts"][-1]
+                return
+
+            wrote = False
+            for item_text in snap["thoughts"]:
+                if self.last_emitted_thought_item and item_text.startswith(self.last_emitted_thought_item):
+                    delta = item_text[len(self.last_emitted_thought_item) :]
+                    if delta:
+                        self._write_thought_fragment(delta)
+                        self.emitted_thought_text += delta
+                        wrote = True
+                    self.seen_thought_items.add(item_text)
+                    self.last_emitted_thought_item = item_text
+                    continue
+                if item_text in self.seen_thought_items:
+                    continue
+                if not self.started_thoughts:
+                    self._start_expanded_thoughts_header()
+                elif self.emitted_thought_text and not self.emitted_thought_text.endswith("\n"):
+                    sys.stdout.write("\n")
+                    self.thought_at_line_start = True
+                    self.emitted_thought_text += "\n"
+                self._write_thought_fragment(item_text)
+                self.seen_thought_items.add(item_text)
+                self.last_emitted_thought_item = item_text
+                self.emitted_thought_text += item_text
+                wrote = True
+            if wrote:
+                sys.stdout.flush()
+            return
+
+        # 经典模式未指定 --show-thoughts 时也实时输出精简思考标题，消除深度思考期间的黑屏干等
+        for hdr in headers:
+            if hdr not in self.seen_thought_headers:
+                self.seen_thought_headers.add(hdr)
+                print(self.palette.thought(f"[思考] {hdr}"), flush=True)
+
+    def _flush_deferred_as_clean(self) -> None:
+        while self.deferred_lines:
+            dline = self.deferred_lines.pop(0)
+            rendered, self.in_code_block = render_clean_line(dline, self.palette, self.in_code_block)
+            if rendered is not None:
+                sys.stdout.write(rendered + "\n")
+        sys.stdout.flush()
+
+    def _flush_deferred_as_raw(self) -> None:
+        while self.deferred_lines:
+            dline = self.deferred_lines.pop(0)
+            sys.stdout.write(dline + "\n")
+        sys.stdout.flush()
+
+    def _emit_text_delta(self, delta: str) -> None:
+        if not delta:
+            return
+        if not self.started_text:
+            self._clear_spinner()
+            if self.ui_style == "interactive":
+                had_thoughts = self.started_thoughts
+                self._close_thought_block()
+                if had_thoughts:
+                    print("", flush=True)
+                lbl = self.model_label or "Gemini"
+                print(f"{self.palette.accent('✦')} {self.palette.model(lbl)}", flush=True)
+            else:
+                if self.started_thoughts and not self.emitted_thought_text.endswith("\n"):
+                    print("", flush=True)
+                print(self.palette.header("模型输出:"), flush=True)
+            self.started_text = True
+
+        if (
+            self.markdown_mode == "auto"
+            and not self.preserve_markdown
+            and is_genuine_markdown_document(self.raw_received)
+        ):
+            self.preserve_markdown = True
+            self.switched_to_raw = True
+            self._flush_deferred_as_raw()
+            if self.pending_line:
+                sys.stdout.write(self.pending_line)
+                self.pending_line = ""
+            # 只追加本次 delta 未刷部分中扣掉已进入 pending_line 的剩余，已在下面直接写出
+
+        if self.preserve_markdown:
+            self._flush_deferred_as_raw()
+            if self.pending_line:
+                sys.stdout.write(self.pending_line)
+                self.pending_line = ""
+            sys.stdout.write(delta)
+            sys.stdout.flush()
+            return
+
+        self.pending_line += delta
+        while "\n" in self.pending_line:
+            line, self.pending_line = self.pending_line.split("\n", 1)
+            if self.line_flushed_partial:
+                self._flush_deferred_as_clean()
+                sys.stdout.write(render_inline_clean(line, self.palette) + "\n")
+                sys.stdout.flush()
+                self.line_flushed_partial = False
+                continue
+
+            if (
+                self.markdown_mode == "auto"
+                and not self.in_code_block
+                and line.lstrip().startswith("|")
+                and line.count("|") >= 2
+                and len(self.deferred_lines) < 2
+            ):
+                self.deferred_lines.append(line)
+                continue
+
+            self._flush_deferred_as_clean()
+            rendered, self.in_code_block = render_clean_line(line, self.palette, self.in_code_block)
+            if rendered is not None:
+                sys.stdout.write(rendered + "\n")
+                sys.stdout.flush()
+
+        # 行内亚秒级安全分句流式（无未闭合 Markdown 符号且非块前缀起始时立刻刷新）
+        if (
+            self.pending_line
+            and not self.in_code_block
+            and not self.deferred_lines
+            and not _has_open_inline_markdown(self.pending_line)
+        ):
+            can_flush_prefix = self.line_flushed_partial or not re.match(
+                r"^\s*(?:#|>|\*|-|\d+\.|`|\||$)", self.pending_line
+            )
+            hit_boundary = bool(
+                re.search(r"[。！？；，、,.!?;:]\s*$", self.pending_line)
+                or (len(self.pending_line) >= 24 and self.pending_line.endswith(" "))
+            )
+            if can_flush_prefix and hit_boundary:
+                sys.stdout.write(render_inline_clean(self.pending_line, self.palette))
+                sys.stdout.flush()
+                self.pending_line = ""
+                self.line_flushed_partial = True
+
+    def on_frame(self, item: dict[str, Any]) -> None:
+        snap = extract_frame_snapshot(item)
+        self.speed_tracker.observe_snapshot(snap)
+        if not self.enabled:
+            return
+        if not self.started_text:
+            for st in snap["status_updates"]:
+                if st not in self.seen_statuses:
+                    self.seen_statuses.add(st)
+                    self._clear_spinner()
+                    if self.ui_style == "interactive":
+                        print(self.palette.status(f"  ⚙ {st}"), flush=True)
+                    else:
+                        print(self.palette.status(f"[Agent 状态] {st}"), flush=True)
+            self._emit_thoughts_for_frame(snap)
+
+        text = snap["text"]
+        if not text:
+            return
+
+        if text.startswith(self.raw_received):
+            delta = text[len(self.raw_received) :]
+            self.raw_received = text
+            self._emit_text_delta(delta)
+            return
+
+        # 兼容 AST 闭合或尾部微小校正导致的非严格前缀增长，尽量恢复增量流
+        if len(text) > len(self.raw_received) and self.raw_received:
+            cp = _common_prefix_len(self.raw_received, text)
+            rewind = len(self.raw_received) - cp
+            if cp >= int(len(self.raw_received) * 0.8) and rewind <= len(self.pending_line):
+                if rewind > 0:
+                    self.pending_line = self.pending_line[:-rewind]
+                delta = text[cp:]
+                self.raw_received = text
+                self._emit_text_delta(delta)
+
+    def finish(self) -> None:
+        if not self.enabled:
+            return
+        self._clear_spinner()
+        if self.ui_style == "interactive":
+            if self.started_thoughts and not self.started_text:
+                self._close_thought_block()
+        elif self.started_thoughts and not self.started_text and not self.emitted_thought_text.endswith("\n"):
+            print("", flush=True)
+        if self.preserve_markdown:
+            self._flush_deferred_as_raw()
+            if self.pending_line:
+                sys.stdout.write(self.pending_line)
+                self.pending_line = ""
+            if self.started_text and not self.raw_received.endswith("\n"):
+                print("", flush=True)
+            return
+
+        self._flush_deferred_as_clean()
+        if self.pending_line:
+            if self.line_flushed_partial:
+                sys.stdout.write(render_inline_clean(self.pending_line, self.palette) + "\n")
+            else:
+                rendered, self.in_code_block = render_clean_line(
+                    self.pending_line, self.palette, self.in_code_block
+                )
+                if rendered is not None:
+                    sys.stdout.write(rendered + "\n")
+            sys.stdout.flush()
+            self.pending_line = ""
+        elif self.line_flushed_partial:
+            print("", flush=True)
+
+
+def print_summary(
+    summary: dict[str, Any],
+    http_status: str = "",
+    show_thoughts: bool = False,
+    already_streamed_text: str = "",
+    already_streamed_statuses: set[str] | None = None,
+    already_streamed_thoughts: str = "",
+    palette: AnsiPalette | None = None,
+    markdown_mode: str = "auto",
+    prompt: str = "",
+    state: dict[str, Any] | None = None,
+) -> None:
+    """统一打印解析后的对话响应摘要，按 --color 与 --markdown 自动配色清洗。"""
+    pal = palette or AnsiPalette("auto")
+    st_dict = state or {}
+
+    if http_status:
+        status_out = pal.ok(http_status) if http_status == "200" else pal.error(http_status)
+        print(f"{pal.meta('HTTP 状态:')} {status_out}")
+    if summary.get("phases"):
+        phase_str = " -> ".join(summary["phases"])
+        colored_phase = pal.error(phase_str) if summary["phases"][-1] == "FAILED" else pal.meta(phase_str)
+        print(f"{pal.meta('执行阶段:')} {colored_phase}")
+
+    attr_name = summary.get("modelAttributionName", "")
+    resolved_cat = summary.get("resolvedModeCategory", "")
+    if attr_name or resolved_cat:
+        display_actual = attr_name or format_model_display(resolved_cat, "", st_dict)
+        print(f"{pal.meta('实际响应模型:')} {pal.model(display_actual)}")
+
+    if summary.get("conversationId"):
+        coord = (
+            f"conversationId={summary['conversationId']} "
+            f"requestId={summary.get('requestId') or '-'} "
+            f"responseId={summary.get('responseId') or '-'}"
+        )
+        print(f"{pal.meta('会话坐标:')} {pal.meta(coord)}")
+
+    if show_thoughts and summary.get("thoughts") and not already_streamed_thoughts:
+        print(pal.thought("思考摘要:"))
+        for line in summary["thoughts"]:
+            print(pal.thought(f"  - {line}"))
+
+    seen_st = already_streamed_statuses or set()
+    unseen_statuses = [s for s in summary.get("status_updates", []) if s not in seen_st]
+    if not already_streamed_text and unseen_statuses:
+        print(pal.status("Agent 状态更新:"))
+        for line in unseen_statuses:
+            print(pal.status(f"  - {line}"))
+
+    final_text = summary.get("text", "")
+    display_text = str(summary.get("display_text") if summary.get("display_text") is not None else final_text)
+    render_source = final_text if markdown_mode == "raw" else display_text
+    if render_source and render_source != already_streamed_text:
+        header_label = "模型输出 (最终修订):" if already_streamed_text else "模型输出:"
+        print(pal.header(header_label))
+        if markdown_mode == "raw":
+            print(render_source)
+        else:
+            print(render_clean_text(render_source, pal))
+
+    prompts = summary.get("interactive_prompts") or []
+    if prompts:
+        try:
+            import interactive_support as _isup
+
+            _isup.render_interactive_prompts_cli(prompts, pal)
+        except Exception:  # noqa: BLE001
+            pass
+
+    if summary.get("errors"):
+        print(pal.error("服务端错误:"))
+        for err in summary["errors"]:
+            code_str = format_error_code(err)
+            msg = err.get("message") or json.dumps(err, ensure_ascii=False)
+            hint = error_hint_for_code(code_str)
+            print(f"  - {pal.error(f'code={code_str}')} message={msg}{pal.warn(hint)}")
+
+
+def summary_is_failure(summary: dict[str, Any], http_status: str = "") -> bool:
+    """判断汇总结果是否为错误失败（供 CLI 返回正确的非零退出码）。"""
+    if http_status and http_status != "200":
+        return True
+    if summary.get("text") or summary.get("interactive_prompts"):
+        return False
+    phases = summary.get("phases", [])
+    if summary.get("errors"):
+        return True
+    if phases and phases[-1] == "FAILED":
+        return True
+    return False
+
+
+def _print_server_errors(errors: list[dict[str, Any]], pal: AnsiPalette) -> None:
+    """统一打印服务端 GraphQL / BardErrorInfo 错误及排障建议。"""
+    if not errors:
+        return
+    print(pal.error("服务端错误:"))
+    for err in errors:
+        code_str = format_error_code(err)
+        msg = err.get("message") or json.dumps(err, ensure_ascii=False)
+        hint = error_hint_for_code(code_str)
+        print(f"  - {pal.error(f'code={code_str}')} message={msg}{pal.warn(hint)}")
+
+
+def _finalize_chat_turn(
+    *,
+    interactive: bool,
+    thinking_mode: str,
+    result_out: dict[str, Any] | None,
+    args: argparse.Namespace,
+    state: dict[str, Any],
+    prompt: str,
+    meta: dict[str, Any],
+    collected_items: list[dict[str, Any]],
+    live_printer: LiveStreamPrinter,
+    pal: AnsiPalette,
+    markdown_mode: str,
+    timed_out: bool,
+    turn_t0: float,
+    channel_label: str = "http",
+    http_status: str = "",
+    stderr_text: str = "",
+    raw_preview: str = "",
+    webchannel_sid: str = "",
+    cookie_str: str = "",
+) -> int:
+    """统一收尾单轮对话输出（兼容经典详细摘要与交互式紧凑底栏）。"""
+    elapsed = max(0.0, time.monotonic() - turn_t0)
+
+    eff_to = max(1, int(getattr(args, "timeout", None) or _get_effective_stream_timeout()))
+
+    def _hydrate(s: dict[str, Any]) -> dict[str, Any]:
+        try:
+            import interactive_support as _isup
+
+            poll_budget = (
+                float(min(max(30, eff_to), 600))
+                if (not timed_out and (not http_status or http_status == "200"))
+                else 0.0
+            )
+            return _isup.hydrate_summary_interactive_prompts(
+                s,
+                state,
+                cookie_str,
+                persist_conversation=True,
+                wait_for_completion_seconds=poll_budget,
+            )
+        except Exception:  # noqa: BLE001
+            return s
+
+    if not interactive:
+        if webchannel_sid:
+            print(pal.meta(f"WebChannel 会话已建立并关闭 (SID={mask_secret(webchannel_sid, False)})"))
+        if not collected_items:
+            if channel_label == "http":
+                print(f"{pal.meta('HTTP 状态:')} {pal.error(http_status or '(无)')}")
+                if timed_out:
+                    print(f"请求超过 {eff_to}s 超时且未收到有效 JSON 帧。", file=sys.stderr)
+                if stderr_text:
+                    print(f"curl 诊断: {stderr_text}", file=sys.stderr)
+                if raw_preview.strip():
+                    print(f"未解析到有效 JSON 帧，原始响应片段: {raw_preview[:400]}")
+            else:
+                if timed_out:
+                    print(f"WebChannel 请求超过 {eff_to}s 超时且未收到事件载荷。", file=sys.stderr)
+                print(f"未捕获到事件载荷，原始下行片段: {raw_preview[:400]}")
+            if result_out is not None:
+                result_out.update({"summary": {}, "meta": meta, "elapsed": elapsed, "failed": True})
+            return 1
+
+        summary = _hydrate(summarize_graphql_items(collected_items, state))
+        live_printer.speed_tracker.finalize_with_text(str(summary.get("text") or ""))
+        tel = live_printer.speed_tracker.snapshot(finished=True)
+        summary["telemetry"] = tel
+        print_summary(
+            summary,
+            http_status=http_status,
+            show_thoughts=bool(args.show_thoughts),
+            already_streamed_text=live_printer.emitted_text,
+            already_streamed_statuses=live_printer.seen_statuses,
+            already_streamed_thoughts=live_printer.emitted_thought_text,
+            palette=pal,
+            markdown_mode=markdown_mode,
+            prompt=prompt,
+            state=state,
+        )
+        tel_badges = format_telemetry_badges(tel)
+        if tel_badges:
+            print(f"{pal.meta('生成遥测:')} {pal.model(' · '.join(tel_badges))} {pal.meta(f'· 总 {elapsed:.1f}s')}")
+        failed = timed_out or summary_is_failure(summary, http_status=http_status)
+        if result_out is not None:
+            result_out.update({"summary": summary, "meta": meta, "elapsed": elapsed, "failed": failed, "telemetry": tel})
+        if timed_out:
+            label = "流式连接" if channel_label == "http" else "WebChannel 流式连接"
+            print(f"警告: {label}达到 {eff_to}s 超时限制，上方为已捕获的部分结果。", file=sys.stderr)
+            return 1
+        return 1 if failed else 0
+
+    if not collected_items:
+        if channel_label == "http":
+            print(f"{pal.error('请求未返回有效 JSON 帧')} (HTTP {http_status or '无'})")
+            if stderr_text:
+                print(pal.warn(f"  curl 诊断: {stderr_text}"))
+            if raw_preview.strip():
+                print(pal.meta(f"  响应片段: {raw_preview[:240]}"))
+        else:
+            print(pal.error("WebChannel 未捕获到有效事件载荷"))
+            if raw_preview.strip():
+                print(pal.meta(f"  下行片段: {raw_preview[:240]}"))
+        if timed_out:
+            print(pal.warn(f"  ⚠ 请求超过 {eff_to}s 超时"))
+        foot = f"{meta['model_display']} · {meta.get('effort_input') or 'auto'} · {elapsed:.1f}s"
+        print(f"  {pal.error('✗')} {pal.meta(foot)}\n")
+        if result_out is not None:
+            result_out.update({"summary": {}, "meta": meta, "elapsed": elapsed, "failed": True})
+        return 1
+
+    summary = _hydrate(summarize_graphql_items(collected_items, state))
+    live_printer.speed_tracker.finalize_with_text(str(summary.get("text") or ""))
+    tel = live_printer.speed_tracker.snapshot(finished=True)
+    summary["telemetry"] = tel
+    if summary.get("thoughts") and not live_printer.emitted_thought_text:
+        if thinking_mode == "expanded":
+            hdr_meta = " · ".join(p for p in (meta["model_display"], str(meta.get("effort_input") or "auto")) if p)
+            print(f"{pal.accent('∴')} {pal.thought_header(f'Thinking ({hdr_meta})')}")
+            for tline in summary["thoughts"]:
+                for subline in str(tline).splitlines():
+                    print(f"{pal.rail('  │ ')}{pal.thought(subline)}")
+            print(pal.rail(f"  └─ Thought for {elapsed:.1f}s"))
+            print("")
+        elif thinking_mode == "compact":
+            print(f"{pal.accent('  ∴')} {pal.thought(f'Thought for {elapsed:.1f}s (Ctrl+O 展开思考)')}")
+            print("")
+
+    seen_st = live_printer.seen_statuses
+    unseen_statuses = [s for s in summary.get("status_updates", []) if s not in seen_st]
+    if not live_printer.emitted_text and unseen_statuses:
+        for line in unseen_statuses:
+            print(pal.status(f"  ⚙ {line}"))
+
+    final_text = summary.get("text", "")
+    display_text = str(summary.get("display_text") if summary.get("display_text") is not None else final_text)
+    render_source = final_text if markdown_mode == "raw" else display_text
+    if render_source and render_source != live_printer.emitted_text:
+        if live_printer.emitted_text:
+            print(f"{pal.accent('✦')} {pal.model(meta['model_display'] + ' (最终修订)')}")
+        else:
+            print(f"{pal.accent('✦')} {pal.model(meta['model_display'])}")
+        if markdown_mode == "raw":
+            print(render_source)
+        else:
+            print(render_clean_text(render_source, pal))
+
+    prompts = summary.get("interactive_prompts") or []
+    if prompts:
+        try:
+            import interactive_support as _isup
+
+            _isup.render_interactive_prompts_cli(prompts, pal)
+        except Exception:  # noqa: BLE001
+            pass
+
+    if summary.get("errors"):
+        _print_server_errors(summary["errors"], pal)
+
+    failed = timed_out or summary_is_failure(summary, http_status=http_status)
+    actual_model = summary.get("modelAttributionName") or meta["model_display"]
+    cid = summary.get("conversationId") or ""
+    foot_parts = [actual_model, str(meta.get("effort_input") or "auto"), *format_telemetry_badges(tel), f"{elapsed:.1f}s"]
+    if cid:
+        foot_parts.append(cid)
+    mark = pal.error("✗") if failed else pal.ok("✓")
+    print(f"  {mark} {pal.meta(' · '.join(foot_parts))}")
+    if timed_out:
+        print(pal.warn(f"  ⚠ 流式连接达到 {eff_to}s 超时限制，上方为已捕获的部分结果"), flush=True)
+    print("")
+
+    if result_out is not None:
+        result_out.update({"summary": summary, "meta": meta, "elapsed": elapsed, "failed": failed, "telemetry": tel})
+    return 1 if failed else 0
+
+
+def format_safe_http_curl(gql_sub_url: str, body: str, ext_525001261: str) -> str:
+    """生成带占位符的可复制安全版方案 A curl 命令。"""
+    eff_origin = _get_origin()
+    return (
+        f'curl -sS -N -X POST "{gql_sub_url}" \\\n'
+        '  -H "Cookie: ${GEMINI_COOKIE}" \\\n'
+        f'  -H "Origin: {eff_origin}" \\\n'
+        f'  -H "Referer: {eff_origin}/" \\\n'
+        '  -H "Content-Type: application/json" \\\n'
+        '  -H "Accept: application/json" \\\n'
+        '  -H "X-Framework-XSRF-Token: ${GEMINI_XSRF}" \\\n'
+        f'  -H "x-goog-ext-525001261-bin: {ext_525001261}" \\\n'
+        f"  --data {shlex.quote(body)}"
+    )
+
+
+def _is_xsrf_400_error(http_status: str, body_text: str) -> bool:
+    """对齐 bg3_mountIsland.js lu()/uu()：检测 XSRF 失效导致的 HTTP 400（含 fava.request.XsrfData）。"""
+    if http_status != "400":
+        return False
+    if re.search(r"XsrfException|XSRF token", body_text, re.I):
+        return True
+    cleaned = strip_xssi_prefix(body_text).strip()
+    if not cleaned:
+        return False
+    try:
+        parsed = json.loads(cleaned)
+    except json.JSONDecodeError:
+        return False
+    entries_to_check = parsed if isinstance(parsed, list) else ([parsed] if isinstance(parsed, dict) else [])
+    for entry in entries_to_check:
+        if not isinstance(entry, dict):
+            continue
+        err = entry.get("error")
+        if not isinstance(err, dict):
+            continue
+        details = err.get("details")
+        if isinstance(details, list):
+            for detail in details:
+                if isinstance(detail, dict) and detail.get("@type") == XSRF_ERROR_TYPE_URL:
+                    return True
+    return False
+
+
+def _handle_turn_interrupt(
+    live_printer: LiveStreamPrinter,
+    pal: AnsiPalette,
+    result_out: dict[str, Any] | None,
+) -> int:
+    """统一处理流式对话期间的 Ctrl+C 中断（保持会话上下文不丢失）。"""
+    live_printer.finish()
+    print(f"\n{pal.warn('⊘ 已中断当前生成（会话上下文保留，可继续提问）')}\n", flush=True)
+    if result_out is not None:
+        result_out["interrupted"] = True
+    return 130
+
+
+def _stream_http_subscription(
+    url: str,
+    headers: list[str],
+    body: str,
+    timeout: int,
+    raw_mode: bool,
+    live_printer: LiveStreamPrinter,
+) -> tuple[str, str, list[dict[str, Any]], bool, str, bool]:
+    """流式读取方案 A HTTP 订阅响应（滑动空闲看门狗：只要持续收到思考或正文帧即自动续期，不误杀长程 Deep Think）。"""
+    marker = "\n__HTTP_STATUS__:"
+    idle_timeout = max(1, int(timeout or _get_effective_stream_timeout()))
+    curl_max_time = max(idle_timeout * 4, MAX_STREAM_WALL_TIME)
+    conn_to = min(_get_effective_connect_timeout(), idle_timeout)
+    with tempfile.TemporaryDirectory(prefix="agx_sub_") as tmpdir:
+        os.chmod(tmpdir, 0o700)
+        tdir = Path(tmpdir)
+        body_path = _write_temp_secret_bytes(tdir, "body.json", body.encode("utf-8"))
+        cfg_text = _build_curl_config(
+            url=url,
+            method="POST",
+            headers=headers,
+            body_file=str(body_path),
+            connect_timeout=conn_to,
+            max_time=curl_max_time,
+            write_out=f"{marker}%{{http_code}}",
+        )
+        cfg_path = _write_temp_secret_bytes(tdir, "curl.cfg", cfg_text.encode("utf-8"))
+
+        proc = subprocess.Popen(
+            ["curl", "-sS", "-N", "-K", str(cfg_path)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            bufsize=0,
+        )
+        assert proc.stdout is not None
+        fd = proc.stdout.fileno()
+        sel = selectors.DefaultSelector()
+        sel.register(fd, selectors.EVENT_READ)
+        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        parser = GraphQLArrayStreamParser()
+        raw_chunks: list[str] = []
+        items: list[dict[str, Any]] = []
+        saw_terminal = False
+        timed_out = False
+        interrupted = False
+        idle_deadline = time.monotonic() + idle_timeout + 5
+
+        try:
+            while True:
+                rem = idle_deadline - time.monotonic()
+                if rem <= 0:
+                    timed_out = True
+                    break
+                live_printer.on_tick()
+                sel_timeout = min(0.12 if live_printer.spinner_enabled else 0.5, rem)
+                events = sel.select(timeout=sel_timeout)
+                if not events:
+                    if proc.poll() is not None:
+                        break
+                    continue
+                chunk = os.read(fd, 65536)
+                if not chunk:
+                    break
+                idle_deadline = time.monotonic() + idle_timeout
+                text = decoder.decode(chunk, final=False)
+                raw_chunks.append(text)
+                if not raw_mode:
+                    new_items = parser.push(text)
+                    for it in new_items:
+                        items.append(it)
+                        if extract_frame_snapshot(it).get("phase") in TERMINAL_PHASES:
+                            saw_terminal = True
+                        live_printer.on_frame(it)
+            tail = decoder.decode(b"", final=True)
+            if tail:
+                raw_chunks.append(tail)
+                if not raw_mode:
+                    for it in parser.push(tail):
+                        items.append(it)
+                        if extract_frame_snapshot(it).get("phase") in TERMINAL_PHASES:
+                            saw_terminal = True
+                        live_printer.on_frame(it)
+        except KeyboardInterrupt:
+            interrupted = True
+        finally:
+            sel.close()
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=2)
+
+        stderr_text = proc.stderr.read().decode("utf-8", errors="replace").strip() if proc.stderr else ""
+        if proc.returncode == 28 and not interrupted and not saw_terminal:
+            timed_out = True
+
+    full_raw = "".join(raw_chunks)
+    http_status = ""
+    body_text = full_raw
+    if marker in full_raw:
+        body_text, _, http_status = full_raw.rpartition(marker)
+        http_status = http_status.strip()
+    if not raw_mode and not items and body_text:
+        items = decode_json_stream_items(body_text)
+    return http_status, body_text, items, timed_out, stderr_text, interrupted
+
+
+def chat_http_mode(
+    prompt: str,
+    args: argparse.Namespace,
+    state: dict[str, Any],
+    cookie_str: str,
+    interactive: bool = False,
+    thinking_mode: str = "",
+    result_out: dict[str, Any] | None = None,
+) -> int:
+    """方案 A：通过 BG3 GraphQL HTTP executeSubscription 单条 curl 发起对话（含流式输出与 400 XSRF 自动刷新重试）。"""
+    turn_t0 = time.monotonic()
+    pal = get_palette(args)
+    markdown_mode = getattr(args, "markdown", "auto") or "auto"
+    effective_thinking = thinking_mode or ("expanded" if getattr(args, "show_thoughts", False) else ("compact" if interactive else ""))
+    turn_id = str(uuid.uuid4())
+    _, variables, meta = build_graphql_payloads(prompt, turn_id, args, state)
+    body = json.dumps(
+        {"querySignature": _get_effective_gql_signature(state), "variables": variables},
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    bl = str(state.get("bl") or _get_effective_default_bl())
+    rpc_prefix = normalize_rpc_prefix(str(state.get("rpc_prefix", DEFAULT_RPC_PREFIX)))
+    gql_sub_url = build_rpc_endpoints(rpc_prefix)["gql_sub_url"]
+    ext_525001261 = build_ext_525001261(
+        bl=bl,
+        locale=_get_effective_locale(state),
+        mode_category_num=meta["mode_cat_num"],
+        thinking_level_num=meta["thinking_num"],
+        mode_id=meta["mode_id"],
+        routing_variant_id=meta["routing_variant_id"],
+    )
+
+    def _new_printer() -> LiveStreamPrinter:
+        return LiveStreamPrinter(
+            enabled=not args.raw and not args.no_stream,
+            palette=pal,
+            markdown_mode=markdown_mode,
+            prompt=prompt,
+            show_thoughts=(effective_thinking == "expanded") if interactive else bool(args.show_thoughts),
+            ui_style="interactive" if interactive else "classic",
+            thinking_mode=effective_thinking,
+            model_label=meta["model_display"],
+            effort_label=str(meta.get("effort_input") or "auto"),
+        )
+
+    xsrf = str(state.get("graphql_xsrf") or "")
+    live_printer = _new_printer()
+    try:
+        if not xsrf and cookie_str and not args.allow_unauth:
+            if interactive:
+                live_printer.on_tick()
+            _, fetched_xsrf = fetch_graphql_xsrf(cookie_str=cookie_str, rpc_prefix=rpc_prefix, timeout=20)
+            if fetched_xsrf:
+                xsrf = fetched_xsrf
+                state["graphql_xsrf"] = xsrf
+                save_state(state)
+                save_env_file(state)
+    except KeyboardInterrupt:
+        return _handle_turn_interrupt(live_printer, pal, result_out)
+
+    if not interactive:
+        print_effective_chat_meta("http", meta, palette=pal)
+    if args.print_curl:
+        print(pal.meta("可复现 curl 命令（敏感值已占位）:"))
+        print(format_safe_http_curl(gql_sub_url, body, ext_525001261))
+        print("")
+
+    def _build_headers(token: str) -> list[str]:
+        eff_origin = _get_origin()
+        hdrs = [
+            f"Origin: {eff_origin}",
+            f"Referer: {eff_origin}/",
+            "Content-Type: application/json",
+            "Accept: application/json",
+            f"X-Framework-XSRF-Token: {token}",
+            f"x-goog-ext-525001261-bin: {ext_525001261}",
+        ]
+        if cookie_str:
+            hdrs.append(f"Cookie: {cookie_str}")
+        return hdrs
+
+    if interactive:
+        live_printer.on_tick()
+    http_status, body_text, items, timed_out, stderr_text, interrupted = _stream_http_subscription(
+        url=gql_sub_url,
+        headers=_build_headers(xsrf),
+        body=body,
+        timeout=args.timeout,
+        raw_mode=args.raw,
+        live_printer=live_printer,
+    )
+    if interrupted:
+        return _handle_turn_interrupt(live_printer, pal, result_out)
+
+    # 对齐 bg3_mountIsland.js Vl()：HTTP 400 XSRF 过期时自动静默刷新一次并重发
+    if _is_xsrf_400_error(http_status, body_text) and cookie_str:
+        print(pal.warn("[提示] 检测到 XSRF 令牌已过期，正在自动刷新并重试一次..."), flush=True)
+        try:
+            _, new_xsrf = fetch_graphql_xsrf(cookie_str=cookie_str, rpc_prefix=rpc_prefix, timeout=20)
+        except KeyboardInterrupt:
+            return _handle_turn_interrupt(live_printer, pal, result_out)
+        if new_xsrf:
+            state["graphql_xsrf"] = new_xsrf
+            save_state(state)
+            save_env_file(state)
+            live_printer = _new_printer()
+            if interactive:
+                live_printer.on_tick()
+            http_status, body_text, items, timed_out, stderr_text, interrupted = _stream_http_subscription(
+                url=gql_sub_url,
+                headers=_build_headers(new_xsrf),
+                body=body,
+                timeout=args.timeout,
+                raw_mode=args.raw,
+                live_printer=live_printer,
+            )
+            if interrupted:
+                return _handle_turn_interrupt(live_printer, pal, result_out)
+
+    live_printer.finish()
+
+    if args.raw:
+        print(f"HTTP 状态: {http_status}")
+        print(body_text)
+        return 0 if http_status == "200" and not timed_out else 1
+
+    return _finalize_chat_turn(
+        interactive=interactive,
+        thinking_mode=effective_thinking,
+        result_out=result_out,
+        args=args,
+        state=state,
+        prompt=prompt,
+        meta=meta,
+        collected_items=items,
+        live_printer=live_printer,
+        pal=pal,
+        markdown_mode=markdown_mode,
+        timed_out=timed_out,
+        turn_t0=turn_t0,
+        channel_label="http",
+        http_status=http_status,
+        stderr_text=stderr_text,
+        raw_preview=body_text,
+        cookie_str=cookie_str,
+    )
+
+
+def parse_webchannel_frames(buf: str) -> tuple[list[Any], str]:
+    """从 Google Closure WebChannel 长度前缀流中解析完整的 JSON 数组帧。"""
+    frames: list[Any] = []
+    decoder = json.JSONDecoder()
+    pos = 0
+    n = len(buf)
+
+    while pos < n:
+        while pos < n and buf[pos] in " \t\r\n":
+            pos += 1
+        if pos >= n:
+            break
+        if buf[pos].isdigit():
+            nl = buf.find("\n", pos)
+            if nl == -1:
+                break
+            line = buf[pos:nl].strip()
+            if line.isdigit():
+                pos = nl + 1
+                continue
+        if buf[pos] != "[":
+            nl = buf.find("\n", pos)
+            if nl == -1:
+                break
+            pos = nl + 1
+            continue
+        try:
+            obj, end_pos = decoder.raw_decode(buf, pos)
+        except json.JSONDecodeError:
+            break
+        frames.append(obj)
+        pos = end_pos
+
+    return frames, buf[pos:]
+
+
+def chat_webchannel_mode(
+    prompt: str,
+    args: argparse.Namespace,
+    state: dict[str, Any],
+    cookie_str: str,
+    interactive: bool = False,
+    thinking_mode: str = "",
+    result_out: dict[str, Any] | None = None,
+) -> int:
+    """方案 B：通过 BG3 WebChannel JSON (/v1/executeGraphqlStream) 三步双工发起对话。"""
+    turn_t0 = time.monotonic()
+    cookies = cookie_to_dict(cookie_str)
+    bl = str(state.get("bl") or _get_effective_default_bl())
+    api_key = str(state.get("api_key") or DEFAULT_API_KEY)
+    server_token = str(state.get("server_token") or "")
+    authuser = str(state.get("authuser") or "0")
+    pa_host = _get_effective_pa_host(state)
+    endpoint = f"{pa_host}/v1/executeGraphqlStream"
+    authuser_qs = f"&authuser={urllib.parse.quote(authuser, safe='')}" if authuser != "0" else ""
+
+    pal = get_palette(args)
+    markdown_mode = getattr(args, "markdown", "auto") or "auto"
+    effective_thinking = thinking_mode or ("expanded" if getattr(args, "show_thoughts", False) else ("compact" if interactive else ""))
+    turn_id = str(uuid.uuid4())
+    req_obj, variables, meta = build_graphql_payloads(prompt, turn_id, args, state)
+    eff_locale = _get_effective_locale(state)
+    ext_headers = build_ext_headers(
+        bl=bl,
+        turn_id=turn_id,
+        locale=eff_locale,
+        mode_category_num=meta["mode_cat_num"],
+        thinking_level_num=meta["thinking_num"],
+        mode_id=meta["mode_id"],
+        routing_variant_id=meta["routing_variant_id"],
+    )
+    sapisid_auth = compute_sapisidhash(cookies) if cookies else ""
+
+    if not interactive:
+        print_effective_chat_meta("webchannel", meta, palette=pal)
+
+    # 对齐 vLefie.js _.ITb / vqb：认证与协议头在 handshake、backchannel、forward、terminate 均需携带
+    auth_hdr_lines: list[str] = []
+    if sapisid_auth:
+        auth_hdr_lines.append(f"Authorization:{sapisid_auth}")
+    auth_hdr_lines.extend([
+        f"X-Goog-AuthUser:{authuser}",
+        f"X-Goog-Api-Key:{api_key}",
+        "X-Client-Protocol:webchannel",
+    ])
+    if server_token:
+        auth_hdr_lines.append(f"X-Server-Token:{server_token}")
+
+    init_hdr_lines = list(auth_hdr_lines)
+    init_hdr_lines.append("X-WebChannel-Content-Type:application/json")
+    for k, v in ext_headers.items():
+        init_hdr_lines.append(f"{k}:{v}")
+
+    encoded_auth_hdrs = urllib.parse.quote("".join(f"{line}\r\n" for line in auth_hdr_lines), safe="")
+    encoded_init_hdrs = urllib.parse.quote("".join(f"{line}\r\n" for line in init_hdr_lines), safe="")
+
+    client_metadata: dict[str, Any] = {
+        "locale": eff_locale,
+        "requestSource": "SOURCE_UNSPECIFIED",
+        "turnId": turn_id,
+    }
+    if meta["mode_id"]:
+        client_metadata["modeId"] = meta["mode_id"]
+
+    req0 = json.dumps(
+        {
+            "sessionRequest": {
+                "initialRequest": {
+                    "clientSessionTimeUsec": "0",
+                    "clientMetadata": client_metadata,
+                    "sessionStart": {
+                        "bard": {
+                            "requestTemplate": req_obj,
+                            "interactionMode": "BARD_INTERACTION_MODE_CLASSIC",
+                        }
+                    },
+                }
+            }
+        },
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    req1 = json.dumps(
+        {
+            "start": {
+                "subscriptionId": "1",
+                "persistedQueryId": _get_effective_gql_signature(state),
+                "operationName": _get_effective_gql_operation(),
+                "variablesJson": json.dumps(variables, ensure_ascii=False, separators=(",", ":")),
+            }
+        },
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+
+    base_rid = random.randint(10000, 89999)
+    handshake_url = (
+        f"{endpoint}?VER=8&RID={base_rid}&CVER=22&X-HTTP-Session-Id=gsessionid"
+        f"&%24httpHeaders={encoded_init_hdrs}&t=1{authuser_qs}"
+    )
+
+    if args.print_curl:
+        print("方案 B 握手 URL 模板（含 $httpHeaders，已含签名与 4 个 -bin 头）:")
+        print(
+            f'curl -sS -i -X POST "{endpoint}?VER=8&RID={base_rid}&CVER=22&X-HTTP-Session-Id=gsessionid&%24httpHeaders=..." '
+            '--data "count=0"'
+        )
+        print("")
+
+    eff_origin = _get_origin()
+    base_headers = [
+        f"Origin: {eff_origin}",
+        f"Referer: {eff_origin}/",
+    ]
+    if cookie_str:
+        base_headers.append(f"Cookie: {cookie_str}")
+    form_headers = base_headers + ["Content-Type: application/x-www-form-urlencoded"]
+
+    collected_items: list[dict[str, Any]] = []
+    raw_chunks: list[str] = []
+    saw_terminal = False
+    timed_out = False
+    interrupted = False
+    last_aid = 0
+    buf = ""
+    utf8_decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+    live_printer = LiveStreamPrinter(
+        enabled=not args.raw and not args.no_stream,
+        palette=pal,
+        markdown_mode=markdown_mode,
+        prompt=prompt,
+        show_thoughts=(effective_thinking == "expanded") if interactive else bool(args.show_thoughts),
+        ui_style="interactive" if interactive else "classic",
+        thinking_mode=effective_thinking,
+        model_label=meta["model_display"],
+        effort_label=str(meta.get("effort_input") or "auto"),
+    )
+
+    def _consume_frames(frames: list[Any]) -> None:
+        nonlocal last_aid, saw_terminal
+        for frame in frames:
+            if not isinstance(frame, list):
+                continue
+            for entry in frame:
+                if not (isinstance(entry, list) and len(entry) >= 2):
+                    continue
+                if isinstance(entry[0], int) and entry[0] > last_aid:
+                    last_aid = entry[0]
+                payload = entry[1]
+                if not isinstance(payload, list):
+                    continue
+                for msg in payload:
+                    if not isinstance(msg, dict):
+                        continue
+                    if "complete" in msg:
+                        saw_terminal = True
+                    sess_resp = msg.get("sessionResponse")
+                    if isinstance(sess_resp, dict) and (
+                        sess_resp.get("disconnectConfirmed") is not None
+                        or sess_resp.get("reconnect") is not None
+                    ):
+                        saw_terminal = True
+                    event = msg.get("event")
+                    if isinstance(event, dict) and isinstance(event.get("payloadJson"), str):
+                        try:
+                            parsed_ev = json.loads(event["payloadJson"])
+                        except json.JSONDecodeError:
+                            continue
+                        if isinstance(parsed_ev, dict):
+                            collected_items.append(parsed_ev)
+                            live_printer.on_frame(parsed_ev)
+                            if parsed_ev.get("errors") or parsed_ev.get("error"):
+                                saw_terminal = True
+                            ev_data = parsed_ev.get("data")
+                            gen = ev_data.get("generate") if isinstance(ev_data, dict) else None
+                            if isinstance(gen, dict) and gen.get("phase") in TERMINAL_PHASES:
+                                saw_terminal = True
+
+    sid = ""
+    try:
+        if interactive:
+            live_printer.on_tick()
+        _, _, handshake = run_curl_request(
+            url=handshake_url,
+            method="POST",
+            headers=form_headers,
+            body="count=0",
+            include_headers=True,
+            timeout=20,
+            with_meta=False,
+        )
+        gsid_match = re.search(r"^x-http-session-id:\s*([^\r\n]+)", handshake, re.I | re.M)
+        sid_match = re.search(r'"c","([^"]+)"', handshake)
+        if not gsid_match or not sid_match:
+            live_printer.finish()
+            print(f"WebChannel 握手失败，响应摘要:\n{handshake[:500]}", file=sys.stderr)
+            if result_out is not None:
+                result_out["failed"] = True
+            return 1
+
+        gsid = gsid_match.group(1).strip()
+        sid = sid_match.group(1).strip()
+        gsid_q = urllib.parse.quote(gsid, safe="")
+        sid_q = urllib.parse.quote(sid, safe="")
+
+        back_url = (
+            f"{endpoint}?gsessionid={gsid_q}&VER=8&RID=rpc&SID={sid_q}"
+            f"&AID=0&CI=0&TYPE=xmlhttp&%24httpHeaders={encoded_auth_hdrs}&t=1{authuser_qs}"
+        )
+
+        with tempfile.TemporaryDirectory(prefix="agx_wc_") as tmpdir:
+            os.chmod(tmpdir, 0o700)
+            wc_idle_to = max(1, int(args.timeout or _get_effective_stream_timeout()))
+            back_cfg = _build_curl_config(
+                url=back_url,
+                method="GET",
+                headers=base_headers,
+                connect_timeout=min(_get_effective_connect_timeout(), wc_idle_to),
+                max_time=max(wc_idle_to * 4, MAX_STREAM_WALL_TIME),
+            )
+            back_cfg_path = _write_temp_secret_bytes(Path(tmpdir), "back.cfg", back_cfg.encode("utf-8"))
+            proc = subprocess.Popen(
+                ["curl", "-sS", "-N", "-K", str(back_cfg_path)],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                bufsize=0,
+            )
+            selector: selectors.BaseSelector | None = None
+            try:
+                if interactive:
+                    live_printer.on_tick()
+                time.sleep(0.35)
+
+                forward_url = (
+                    f"{endpoint}?gsessionid={gsid_q}&VER=8&SID={sid_q}"
+                    f"&RID={base_rid + 1}&AID={last_aid}&%24httpHeaders={encoded_auth_hdrs}&t=1{authuser_qs}"
+                )
+                post_body = (
+                    "count=2&ofs=0"
+                    f"&req0___data__={urllib.parse.quote(req0, safe='')}"
+                    f"&req1___data__={urllib.parse.quote(req1, safe='')}"
+                )
+                if interactive:
+                    live_printer.on_tick()
+                fwd_status, _, fwd_body = run_curl_request(
+                    url=forward_url,
+                    method="POST",
+                    headers=form_headers,
+                    body=post_body,
+                    timeout=20,
+                    with_meta=True,
+                )
+                if fwd_status and fwd_status != "200":
+                    live_printer.finish()
+                    print(
+                        f"WebChannel 上行消息发送失败 (HTTP {fwd_status}): {fwd_body[:300]}",
+                        file=sys.stderr,
+                    )
+                    if result_out is not None:
+                        result_out["failed"] = True
+                    return 1
+
+                assert proc.stdout is not None
+                fd = proc.stdout.fileno()
+                selector = selectors.DefaultSelector()
+                selector.register(fd, selectors.EVENT_READ)
+                deadline = time.monotonic() + wc_idle_to
+
+                while True:
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        if not saw_terminal:
+                            timed_out = True
+                        break
+                    live_printer.on_tick()
+                    sel_timeout = max(0.05, min(0.12 if live_printer.spinner_enabled else 0.5, rem))
+                    events = selector.select(timeout=sel_timeout)
+                    if not events:
+                        if saw_terminal or proc.poll() is not None:
+                            break
+                        continue
+
+                    chunk = os.read(fd, 65536)
+                    if not chunk:
+                        break
+                    if not saw_terminal:
+                        deadline = time.monotonic() + wc_idle_to
+                    text_chunk = utf8_decoder.decode(chunk, final=False)
+                    raw_chunks.append(text_chunk)
+                    buf += text_chunk
+
+                    frames, buf = parse_webchannel_frames(buf)
+                    _consume_frames(frames)
+                    if saw_terminal:
+                        deadline = min(deadline, time.monotonic() + 0.35)
+
+                tail = utf8_decoder.decode(b"", final=True)
+                if tail:
+                    raw_chunks.append(tail)
+                    buf += tail
+                if buf.strip():
+                    rem_frames, buf = parse_webchannel_frames(buf)
+                    _consume_frames(rem_frames)
+            finally:
+                if selector is not None:
+                    selector.close()
+                term_url = (
+                    f"{endpoint}?gsessionid={gsid_q}&VER=8&SID={sid_q}"
+                    f"&RID={base_rid + 2}&AID={last_aid}&TYPE=terminate&%24httpHeaders={encoded_auth_hdrs}&t=1{authuser_qs}"
+                )
+                try:
+                    run_curl_request(
+                        url=term_url,
+                        method="POST",
+                        headers=base_headers,
+                        timeout=5,
+                        with_meta=False,
+                    )
+                except Exception:
+                    pass
+                if proc.poll() is None:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=2)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait(timeout=2)
+                if proc.returncode == 28 and not saw_terminal:
+                    timed_out = True
+    except KeyboardInterrupt:
+        interrupted = True
+
+    if interrupted:
+        return _handle_turn_interrupt(live_printer, pal, result_out)
+
+    live_printer.finish()
+
+    if args.raw:
+        print("".join(raw_chunks))
+        return 0 if raw_chunks and not timed_out else 1
+
+    return _finalize_chat_turn(
+        interactive=interactive,
+        thinking_mode=effective_thinking,
+        result_out=result_out,
+        args=args,
+        state=state,
+        prompt=prompt,
+        meta=meta,
+        collected_items=collected_items,
+        live_printer=live_printer,
+        pal=pal,
+        markdown_mode=markdown_mode,
+        timed_out=timed_out,
+        turn_t0=turn_t0,
+        channel_label="webchannel",
+        raw_preview="".join(raw_chunks),
+        webchannel_sid=sid,
+        cookie_str=cookie_str,
+    )
+
+
+def _refresh_xsrf_threadsafe(
+    cookie_str: str,
+    rpc_prefix: str,
+    stale_xsrf: str,
+    state: dict[str, Any],
+    timeout: int = 20,
+) -> str:
+    """并发安全地刷新 GraphQL XSRF 令牌（不覆盖用户现有会话坐标）。"""
+    with _XSRF_LOCK:
+        disk_state = load_state()
+        disk_xsrf = str(disk_state.get("graphql_xsrf") or "")
+        if disk_xsrf and disk_xsrf != stale_xsrf:
+            state["graphql_xsrf"] = disk_xsrf
+            return disk_xsrf
+        _, new_xsrf = fetch_graphql_xsrf(cookie_str=cookie_str, rpc_prefix=rpc_prefix, timeout=timeout)
+        if new_xsrf:
+            with _state_flock():
+                latest = load_state()
+                if latest:
+                    latest["graphql_xsrf"] = new_xsrf
+                    save_state(latest)
+                    save_env_file(latest)
+                else:
+                    state["graphql_xsrf"] = new_xsrf
+                    save_state(state)
+                    save_env_file(state)
+            state["graphql_xsrf"] = new_xsrf
+        return new_xsrf
+
+
+def _is_xsrf_400_frame(item: dict[str, Any]) -> bool:
+    """判断单个解析后的 JSON 帧是否为 XSRF 失效错误帧（便于自动重试前不提前回调上层）。"""
+    err = item.get("error")
+    if not isinstance(err, dict):
+        return False
+    details = err.get("details")
+    if isinstance(details, list):
+        for detail in details:
+            if isinstance(detail, dict) and detail.get("@type") == XSRF_ERROR_TYPE_URL:
+                return True
+    msg = str(err.get("message") or "")
+    return bool(re.search(r"XsrfException|XSRF token", msg, re.I))
+
+
+def _stream_http_raw_callback(
+    url: str,
+    headers: list[str],
+    body: str,
+    timeout: int,
+    on_frame: Callable[[dict[str, Any], dict[str, Any]], None] | None = None,
+    cancel_event: threading.Event | None = None,
+) -> tuple[str, str, list[dict[str, Any]], bool, str, bool]:
+    """静默、可取消、滑动空闲看门狗驱动的方案 A HTTP 订阅流（活跃思考或流式输出期间自动续期）。"""
+    marker = "\n__HTTP_STATUS__:"
+    idle_timeout = max(1, int(timeout or _get_effective_stream_timeout()))
+    curl_max_time = max(idle_timeout * 4, MAX_STREAM_WALL_TIME)
+    conn_to = min(_get_effective_connect_timeout(), idle_timeout)
+    with tempfile.TemporaryDirectory(prefix="agx_stream_") as tmpdir:
+        os.chmod(tmpdir, 0o700)
+        tdir = Path(tmpdir)
+        body_path = _write_temp_secret_bytes(tdir, "body.json", body.encode("utf-8"))
+        cfg_text = _build_curl_config(
+            url=url,
+            method="POST",
+            headers=headers,
+            body_file=str(body_path),
+            connect_timeout=conn_to,
+            max_time=curl_max_time,
+            write_out=f"{marker}%{{http_code}}",
+        )
+        cfg_path = _write_temp_secret_bytes(tdir, "curl.cfg", cfg_text.encode("utf-8"))
+
+        proc = subprocess.Popen(
+            ["curl", "-sS", "-N", "-K", str(cfg_path)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            bufsize=0,
+        )
+        assert proc.stdout is not None
+        fd = proc.stdout.fileno()
+        sel = selectors.DefaultSelector()
+        sel.register(fd, selectors.EVENT_READ)
+        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        parser = GraphQLArrayStreamParser()
+        raw_chunks: list[str] = []
+        items: list[dict[str, Any]] = []
+        saw_terminal = False
+        timed_out = False
+        cancelled = False
+        idle_deadline = time.monotonic() + idle_timeout + 5
+
+        try:
+            while True:
+                if cancel_event is not None and cancel_event.is_set():
+                    cancelled = True
+                    break
+                rem = idle_deadline - time.monotonic()
+                if rem <= 0:
+                    timed_out = True
+                    break
+                sel_timeout = min(0.08, rem)
+                events = sel.select(timeout=sel_timeout)
+                if not events:
+                    if proc.poll() is not None:
+                        break
+                    continue
+                chunk = os.read(fd, 65536)
+                if not chunk:
+                    break
+                idle_deadline = time.monotonic() + idle_timeout
+                text = decoder.decode(chunk, final=False)
+                raw_chunks.append(text)
+                for it in parser.push(text):
+                    items.append(it)
+                    snap = extract_frame_snapshot(it)
+                    if snap.get("phase") in TERMINAL_PHASES:
+                        saw_terminal = True
+                    if on_frame is not None and not _is_xsrf_400_frame(it):
+                        on_frame(snap, it)
+                        if cancel_event is not None and cancel_event.is_set():
+                            cancelled = True
+                            break
+                if cancelled:
+                    break
+            if not cancelled:
+                tail = decoder.decode(b"", final=True)
+                if tail:
+                    raw_chunks.append(tail)
+                    for it in parser.push(tail):
+                        items.append(it)
+                        snap = extract_frame_snapshot(it)
+                        if snap.get("phase") in TERMINAL_PHASES:
+                            saw_terminal = True
+                        if on_frame is not None and not _is_xsrf_400_frame(it):
+                            on_frame(snap, it)
+        finally:
+            sel.close()
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=2)
+
+        stderr_text = proc.stderr.read().decode("utf-8", errors="replace").strip() if proc.stderr else ""
+        if proc.returncode == 28 and not cancelled and not saw_terminal:
+            timed_out = True
+
+    full_raw = "".join(raw_chunks)
+    http_status = ""
+    body_text = full_raw
+    if marker in full_raw:
+        body_text, _, http_status = full_raw.rpartition(marker)
+        http_status = http_status.strip()
+    if not items and body_text and not cancelled:
+        items = decode_json_stream_items(body_text)
+        if on_frame is not None:
+            for it in items:
+                if not _is_xsrf_400_frame(it):
+                    on_frame(extract_frame_snapshot(it), it)
+    return http_status, body_text, items, timed_out, stderr_text, cancelled
+
+
+def _has_auth_expiry_error(summary: dict[str, Any], http_status: str) -> bool:
+    if http_status in ("401", "403"):
+        return True
+    for err in summary.get("errors") or []:
+        if isinstance(err, dict):
+            c = format_error_code(err)
+            if c in ("1061", "7", "16", "401", "403", "UNAUTHENTICATED", "PERMISSION_DENIED"):
+                return True
+    return False
+
+
+def stream_gemini_turn(
+    prompt: str,
+    state: dict[str, Any],
+    cookie_str: str,
+    *,
+    model: str | None = None,
+    mode_id: str | None = None,
+    effort: str | None = None,
+    transport: str | None = None,
+    feature_mode: str | None = None,
+    routing_variant_id: str | None = None,
+    conversation_id: str = "",
+    parent_request_id: str = "",
+    parent_response_id: str = "",
+    dm: bool = False,
+    timeout: int | None = None,
+    allow_unauth: bool = False,
+    persist_conversation: bool = True,
+    on_frame: Callable[[dict[str, Any], dict[str, Any]], None] | None = None,
+    on_event: Callable[[str, Any], None] | None = None,
+    cancel_event: threading.Event | None = None,
+    _chrome_retried: bool = False,
+) -> dict[str, Any]:
+    """统一、无 stdout 副作用、支持取消与并发的 BG3 流式核心引擎（供 TUI 与 Vertex AI 网关共用）。"""
+    turn_t0 = time.monotonic()
+    eff_stream_to = max(1, int(timeout or _get_effective_stream_timeout()))
+    speed_tracker = StreamSpeedTracker(turn_t0)
+
+    def _tracked_on_frame(snap: dict[str, Any], raw_ev: dict[str, Any]) -> None:
+        speed_tracker.observe_snapshot(snap)
+        if on_frame is not None:
+            on_frame(snap, raw_ev)
+
+    local_state = dict(state)
+    defaults = get_effective_defaults(local_state)
+    channel = (transport or defaults["mode"] or "http").strip().lower()
+    if channel not in ("http", "webchannel"):
+        channel = "http"
+
+    turn_args = argparse.Namespace(
+        model=model,
+        mode_id=mode_id,
+        effort=effort,
+        feature_mode=feature_mode,
+        routing_variant_id=routing_variant_id,
+        dm=bool(dm),
+        cont=False,
+        conversation_id=conversation_id or None,
+        parent_request_id=parent_request_id or None,
+        parent_response_id=parent_response_id or None,
+    )
+    turn_id = str(uuid.uuid4())
+    req_obj, variables, meta = build_graphql_payloads(prompt, turn_id, turn_args, local_state)
+    if on_event is not None:
+        on_event("meta", meta)
+
+    bl = str(local_state.get("bl") or _get_effective_default_bl())
+    rpc_prefix = normalize_rpc_prefix(str(local_state.get("rpc_prefix", DEFAULT_RPC_PREFIX)))
+    eff_locale = _get_effective_locale(local_state)
+
+    if channel == "http":
+        body = json.dumps(
+            {"querySignature": _get_effective_gql_signature(local_state), "variables": variables},
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+        gql_sub_url = build_rpc_endpoints(rpc_prefix)["gql_sub_url"]
+        ext_525001261 = build_ext_525001261(
+            bl=bl,
+            locale=eff_locale,
+            mode_category_num=meta["mode_cat_num"],
+            thinking_level_num=meta["thinking_num"],
+            mode_id=meta["mode_id"],
+            routing_variant_id=meta["routing_variant_id"],
+        )
+
+        xsrf = str(local_state.get("graphql_xsrf") or "")
+        if not xsrf and cookie_str and not allow_unauth:
+            xsrf = _refresh_xsrf_threadsafe(cookie_str, rpc_prefix, "", local_state, timeout=20)
+            if xsrf and on_event is not None:
+                on_event("xsrf_refreshed", xsrf)
+
+        def _build_headers(token: str) -> list[str]:
+            eff_origin = _get_origin()
+            hdrs = [
+                f"Origin: {eff_origin}",
+                f"Referer: {eff_origin}/",
+                "Content-Type: application/json",
+                "Accept: application/json",
+                f"X-Framework-XSRF-Token: {token}",
+                f"x-goog-ext-525001261-bin: {ext_525001261}",
+            ]
+            if cookie_str:
+                hdrs.append(f"Cookie: {cookie_str}")
+            return hdrs
+
+        http_status, body_text, items, timed_out, stderr_text, cancelled = _stream_http_raw_callback(
+            url=gql_sub_url,
+            headers=_build_headers(xsrf),
+            body=body,
+            timeout=eff_stream_to,
+            on_frame=_tracked_on_frame,
+            cancel_event=cancel_event,
+        )
+
+        if not cancelled and _is_xsrf_400_error(http_status, body_text) and cookie_str:
+            new_xsrf = _refresh_xsrf_threadsafe(cookie_str, rpc_prefix, xsrf, local_state, timeout=20)
+            if new_xsrf:
+                if on_event is not None:
+                    on_event("xsrf_refreshed", new_xsrf)
+                speed_tracker = StreamSpeedTracker(time.monotonic())
+                http_status, body_text, items, timed_out, stderr_text, cancelled = _stream_http_raw_callback(
+                    url=gql_sub_url,
+                    headers=_build_headers(new_xsrf),
+                    body=body,
+                    timeout=eff_stream_to,
+                    on_frame=_tracked_on_frame,
+                    cancel_event=cancel_event,
+                )
+
+        summary = summarize_graphql_items(items, local_state, persist_conversation=persist_conversation) if items else {}
+        if summary and not cancelled:
+            try:
+                import interactive_support as _isup
+
+                poll_budget = (
+                    float(min(max(30, eff_stream_to), 600))
+                    if (http_status == "200" and not timed_out)
+                    else 0.0
+                )
+                summary = _isup.hydrate_summary_interactive_prompts(
+                    summary,
+                    local_state,
+                    cookie_str,
+                    persist_conversation=persist_conversation,
+                    wait_for_completion_seconds=poll_budget,
+                    cancel_event=cancel_event,
+                    on_frame=_tracked_on_frame,
+                )
+            except Exception:  # noqa: BLE001
+                pass
+        if summary:
+            speed_tracker.finalize_with_text(str(summary.get("text") or ""))
+            summary["telemetry"] = speed_tracker.snapshot(finished=True)
+        if persist_conversation and "last_conversation" in local_state:
+            state["last_conversation"] = local_state["last_conversation"]
+        if local_state.get("graphql_xsrf"):
+            state["graphql_xsrf"] = local_state["graphql_xsrf"]
+
+        elapsed = max(0.0, time.monotonic() - turn_t0)
+        failed = bool(
+            cancelled
+            or timed_out
+            or not items
+            or summary_is_failure(summary, http_status=http_status)
+        )
+        # 若绑定了本地 Chrome 且遇到 1061 会话轮换过期，自动无感从 Chrome 刷新一次最新 Cookie 并重发
+        if (
+            failed
+            and not cancelled
+            and not timed_out
+            and not _chrome_retried
+            and not allow_unauth
+            and not (summary.get("text") or "").strip()
+            and _has_auth_expiry_error(summary, http_status)
+        ):
+            try:
+                import chrome_cookie as _cc
+
+                refreshed_ok, new_ck, new_st = _cc.try_auto_refresh_from_chrome(local_state)
+                if refreshed_ok and new_ck:
+                    state.update(new_st)
+                    if on_event is not None:
+                        on_event("chrome_cookie_refreshed", True)
+                    return stream_gemini_turn(
+                        prompt,
+                        state,
+                        new_ck,
+                        model=model,
+                        mode_id=mode_id,
+                        effort=effort,
+                        transport=transport,
+                        feature_mode=feature_mode,
+                        routing_variant_id=routing_variant_id,
+                        conversation_id=conversation_id,
+                        parent_request_id=parent_request_id,
+                        parent_response_id=parent_response_id,
+                        dm=dm,
+                        timeout=timeout,
+                        allow_unauth=allow_unauth,
+                        persist_conversation=persist_conversation,
+                        on_frame=on_frame,
+                        on_event=on_event,
+                        cancel_event=cancel_event,
+                        _chrome_retried=True,
+                    )
+            except Exception:  # noqa: BLE001
+                pass
+
+        return {
+            "ok": not failed,
+            "http_status": http_status,
+            "summary": summary,
+            "telemetry": summary.get("telemetry") if isinstance(summary, dict) and summary.get("telemetry") else speed_tracker.snapshot(finished=True),
+            "meta": meta,
+            "elapsed": elapsed,
+            "timed_out": timed_out,
+            "cancelled": cancelled,
+            "stderr_text": stderr_text,
+            "raw_preview": body_text[:600],
+            "channel": "http",
+        }
+
+    # 方案 B：BG3 WebChannel v8 (/v1/executeGraphqlStream)
+    cookies = cookie_to_dict(cookie_str)
+    api_key = str(local_state.get("api_key") or DEFAULT_API_KEY)
+    server_token = str(local_state.get("server_token") or "")
+    authuser = str(local_state.get("authuser") or "0")
+    pa_host = _get_effective_pa_host(local_state)
+    endpoint = f"{pa_host}/v1/executeGraphqlStream"
+    authuser_qs = f"&authuser={urllib.parse.quote(authuser, safe='')}" if authuser != "0" else ""
+
+    ext_headers = build_ext_headers(
+        bl=bl,
+        turn_id=turn_id,
+        locale=eff_locale,
+        mode_category_num=meta["mode_cat_num"],
+        thinking_level_num=meta["thinking_num"],
+        mode_id=meta["mode_id"],
+        routing_variant_id=meta["routing_variant_id"],
+    )
+    sapisid_auth = compute_sapisidhash(cookies) if cookies else ""
+
+    auth_hdr_lines: list[str] = []
+    if sapisid_auth:
+        auth_hdr_lines.append(f"Authorization:{sapisid_auth}")
+    auth_hdr_lines.extend([
+        f"X-Goog-AuthUser:{authuser}",
+        f"X-Goog-Api-Key:{api_key}",
+        "X-Client-Protocol:webchannel",
+    ])
+    if server_token:
+        auth_hdr_lines.append(f"X-Server-Token:{server_token}")
+
+    init_hdr_lines = list(auth_hdr_lines)
+    init_hdr_lines.append("X-WebChannel-Content-Type:application/json")
+    for k, v in ext_headers.items():
+        init_hdr_lines.append(f"{k}:{v}")
+
+    encoded_auth_hdrs = urllib.parse.quote("".join(f"{line}\r\n" for line in auth_hdr_lines), safe="")
+    encoded_init_hdrs = urllib.parse.quote("".join(f"{line}\r\n" for line in init_hdr_lines), safe="")
+
+    client_metadata: dict[str, Any] = {
+        "locale": eff_locale,
+        "requestSource": "SOURCE_UNSPECIFIED",
+        "turnId": turn_id,
+    }
+    if meta["mode_id"]:
+        client_metadata["modeId"] = meta["mode_id"]
+
+    req0 = json.dumps(
+        {
+            "sessionRequest": {
+                "initialRequest": {
+                    "clientSessionTimeUsec": "0",
+                    "clientMetadata": client_metadata,
+                    "sessionStart": {
+                        "bard": {
+                            "requestTemplate": req_obj,
+                            "interactionMode": "BARD_INTERACTION_MODE_CLASSIC",
+                        }
+                    },
+                }
+            }
+        },
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    req1 = json.dumps(
+        {
+            "start": {
+                "subscriptionId": "1",
+                "persistedQueryId": _get_effective_gql_signature(state),
+                "operationName": _get_effective_gql_operation(),
+                "variablesJson": json.dumps(variables, ensure_ascii=False, separators=(",", ":")),
+            }
+        },
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+
+    base_rid = random.randint(10000, 89999)
+    handshake_url = (
+        f"{endpoint}?VER=8&RID={base_rid}&CVER=22&X-HTTP-Session-Id=gsessionid"
+        f"&%24httpHeaders={encoded_init_hdrs}&t=1{authuser_qs}"
+    )
+    eff_origin = _get_origin()
+    base_headers = [f"Origin: {eff_origin}", f"Referer: {eff_origin}/"]
+    if cookie_str:
+        base_headers.append(f"Cookie: {cookie_str}")
+    form_headers = base_headers + ["Content-Type: application/x-www-form-urlencoded"]
+
+    collected_items: list[dict[str, Any]] = []
+    raw_chunks: list[str] = []
+    saw_terminal = False
+    timed_out = False
+    cancelled = False
+    last_aid = 0
+    buf = ""
+    utf8_decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+    stderr_text = ""
+
+    def _consume_frames(frames: list[Any]) -> None:
+        nonlocal last_aid, saw_terminal, cancelled
+        for frame in frames:
+            if not isinstance(frame, list):
+                continue
+            for entry in frame:
+                if not (isinstance(entry, list) and len(entry) >= 2):
+                    continue
+                if isinstance(entry[0], int) and entry[0] > last_aid:
+                    last_aid = entry[0]
+                payload = entry[1]
+                if not isinstance(payload, list):
+                    continue
+                for msg in payload:
+                    if not isinstance(msg, dict):
+                        continue
+                    if "complete" in msg:
+                        saw_terminal = True
+                    sess_resp = msg.get("sessionResponse")
+                    if isinstance(sess_resp, dict) and (
+                        sess_resp.get("disconnectConfirmed") is not None
+                        or sess_resp.get("reconnect") is not None
+                    ):
+                        saw_terminal = True
+                    event = msg.get("event")
+                    if isinstance(event, dict) and isinstance(event.get("payloadJson"), str):
+                        try:
+                            parsed_ev = json.loads(event["payloadJson"])
+                        except json.JSONDecodeError:
+                            continue
+                        if isinstance(parsed_ev, dict):
+                            collected_items.append(parsed_ev)
+                            snap_ev = extract_frame_snapshot(parsed_ev)
+                            speed_tracker.observe_snapshot(snap_ev)
+                            if on_frame is not None:
+                                on_frame(snap_ev, parsed_ev)
+                                if cancel_event is not None and cancel_event.is_set():
+                                    cancelled = True
+                                    return
+                            if parsed_ev.get("errors") or parsed_ev.get("error"):
+                                saw_terminal = True
+                            ev_data = parsed_ev.get("data")
+                            gen = ev_data.get("generate") if isinstance(ev_data, dict) else None
+                            if isinstance(gen, dict) and gen.get("phase") in TERMINAL_PHASES:
+                                saw_terminal = True
+
+    try:
+        _, _, handshake = run_curl_request(
+            url=handshake_url,
+            method="POST",
+            headers=form_headers,
+            body="count=0",
+            include_headers=True,
+            timeout=20,
+            with_meta=False,
+        )
+    except Exception as exc:  # noqa: BLE001
+        return {
+            "ok": False,
+            "http_status": "502",
+            "summary": {},
+            "meta": meta,
+            "elapsed": max(0.0, time.monotonic() - turn_t0),
+            "timed_out": False,
+            "cancelled": False,
+            "stderr_text": f"WebChannel 握手网络异常: {exc}",
+            "raw_preview": str(exc)[:600],
+            "channel": "webchannel",
+        }
+    gsid_match = re.search(r"^x-http-session-id:\s*([^\r\n]+)", handshake, re.I | re.M)
+    sid_match = re.search(r'"c","([^"]+)"', handshake)
+    if not gsid_match or not sid_match:
+        hs_status_match = re.search(r"^HTTP/\S+\s+(\d{3})\b", handshake, re.M)
+        hs_status = hs_status_match.group(1) if hs_status_match else "502"
+        if hs_status == "200":
+            hs_status = "502"
+        return {
+            "ok": False,
+            "http_status": hs_status,
+            "summary": {},
+            "meta": meta,
+            "elapsed": max(0.0, time.monotonic() - turn_t0),
+            "timed_out": False,
+            "cancelled": False,
+            "stderr_text": f"WebChannel 握手失败: {handshake[:300]}",
+            "raw_preview": handshake[:600],
+            "channel": "webchannel",
+        }
+
+    gsid = gsid_match.group(1).strip()
+    sid = sid_match.group(1).strip()
+    gsid_q = urllib.parse.quote(gsid, safe="")
+    sid_q = urllib.parse.quote(sid, safe="")
+    back_url = (
+        f"{endpoint}?gsessionid={gsid_q}&VER=8&RID=rpc&SID={sid_q}"
+        f"&AID=0&CI=0&TYPE=xmlhttp&%24httpHeaders={encoded_auth_hdrs}&t=1{authuser_qs}"
+    )
+
+    with tempfile.TemporaryDirectory(prefix="agx_wc_stream_") as tmpdir:
+        os.chmod(tmpdir, 0o700)
+        wc_idle_to = eff_stream_to
+        back_cfg = _build_curl_config(
+            url=back_url,
+            method="GET",
+            headers=base_headers,
+            connect_timeout=min(_get_effective_connect_timeout(), wc_idle_to),
+            max_time=max(wc_idle_to * 4, MAX_STREAM_WALL_TIME),
+        )
+        back_cfg_path = _write_temp_secret_bytes(Path(tmpdir), "back.cfg", back_cfg.encode("utf-8"))
+        proc = subprocess.Popen(
+            ["curl", "-sS", "-N", "-K", str(back_cfg_path)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            bufsize=0,
+        )
+        selector: selectors.BaseSelector | None = None
+        try:
+            if cancel_event is not None:
+                cancel_event.wait(0.15)
+            else:
+                time.sleep(0.15)
+            if cancel_event is not None and cancel_event.is_set():
+                cancelled = True
+            else:
+                forward_url = (
+                    f"{endpoint}?gsessionid={gsid_q}&VER=8&SID={sid_q}"
+                    f"&RID={base_rid + 1}&AID={last_aid}&%24httpHeaders={encoded_auth_hdrs}&t=1{authuser_qs}"
+                )
+                post_body = (
+                    "count=2&ofs=0"
+                    f"&req0___data__={urllib.parse.quote(req0, safe='')}"
+                    f"&req1___data__={urllib.parse.quote(req1, safe='')}"
+                )
+                try:
+                    fwd_status, _, fwd_body = run_curl_request(
+                        url=forward_url,
+                        method="POST",
+                        headers=form_headers,
+                        body=post_body,
+                        timeout=20,
+                        with_meta=True,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    return {
+                        "ok": False,
+                        "http_status": "502",
+                        "summary": {},
+                        "meta": meta,
+                        "elapsed": max(0.0, time.monotonic() - turn_t0),
+                        "timed_out": False,
+                        "cancelled": False,
+                        "stderr_text": f"WebChannel 上行发送异常: {exc}",
+                        "raw_preview": str(exc)[:600],
+                        "channel": "webchannel",
+                    }
+                if fwd_status and fwd_status != "200":
+                    return {
+                        "ok": False,
+                        "http_status": fwd_status,
+                        "summary": {},
+                        "meta": meta,
+                        "elapsed": max(0.0, time.monotonic() - turn_t0),
+                        "timed_out": False,
+                        "cancelled": False,
+                        "stderr_text": f"WebChannel 上行发送失败 (HTTP {fwd_status}): {fwd_body[:300]}",
+                        "raw_preview": fwd_body[:600],
+                        "channel": "webchannel",
+                    }
+
+                assert proc.stdout is not None
+                fd = proc.stdout.fileno()
+                selector = selectors.DefaultSelector()
+                selector.register(fd, selectors.EVENT_READ)
+                deadline = time.monotonic() + wc_idle_to
+
+                while True:
+                    if cancel_event is not None and cancel_event.is_set():
+                        cancelled = True
+                        break
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        if not saw_terminal:
+                            timed_out = True
+                        break
+                    events = selector.select(timeout=max(0.05, min(0.08, rem)))
+                    if not events:
+                        if saw_terminal or proc.poll() is not None:
+                            break
+                        continue
+                    chunk = os.read(fd, 65536)
+                    if not chunk:
+                        break
+                    if not saw_terminal:
+                        deadline = time.monotonic() + wc_idle_to
+                    text_chunk = utf8_decoder.decode(chunk, final=False)
+                    raw_chunks.append(text_chunk)
+                    buf += text_chunk
+                    frames, buf = parse_webchannel_frames(buf)
+                    _consume_frames(frames)
+                    if cancelled:
+                        break
+                    if saw_terminal:
+                        deadline = min(deadline, time.monotonic() + 0.35)
+
+                if not cancelled:
+                    tail = utf8_decoder.decode(b"", final=True)
+                    if tail:
+                        raw_chunks.append(tail)
+                        buf += tail
+                    if buf.strip():
+                        rem_frames, buf = parse_webchannel_frames(buf)
+                        _consume_frames(rem_frames)
+        finally:
+            if selector is not None:
+                selector.close()
+            term_url = (
+                f"{endpoint}?gsessionid={gsid_q}&VER=8&SID={sid_q}"
+                f"&RID={base_rid + 2}&AID={last_aid}&TYPE=terminate&%24httpHeaders={encoded_auth_hdrs}&t=1{authuser_qs}"
+            )
+            try:
+                run_curl_request(url=term_url, method="POST", headers=base_headers, timeout=5, with_meta=False)
+            except Exception:
+                pass
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=2)
+            if proc.stderr is not None:
+                stderr_text = proc.stderr.read().decode("utf-8", errors="replace").strip()
+            if proc.returncode == 28 and not saw_terminal and not cancelled:
+                timed_out = True
+
+    summary = summarize_graphql_items(collected_items, local_state, persist_conversation=persist_conversation) if collected_items else {}
+    if summary and not cancelled:
+        try:
+            import interactive_support as _isup
+
+            summary = _isup.hydrate_summary_interactive_prompts(
+                summary, local_state, cookie_str, persist_conversation=persist_conversation
+            )
+        except Exception:  # noqa: BLE001
+            pass
+    if summary:
+        speed_tracker.finalize_with_text(str(summary.get("text") or ""))
+        summary["telemetry"] = speed_tracker.snapshot(finished=True)
+    if persist_conversation and "last_conversation" in local_state:
+        state["last_conversation"] = local_state["last_conversation"]
+    elapsed = max(0.0, time.monotonic() - turn_t0)
+    failed = bool(cancelled or timed_out or not collected_items or summary_is_failure(summary))
+    return {
+        "ok": not failed,
+        "http_status": "200" if collected_items else "",
+        "summary": summary,
+        "telemetry": summary.get("telemetry") if isinstance(summary, dict) and summary.get("telemetry") else speed_tracker.snapshot(finished=True),
+        "meta": meta,
+        "elapsed": elapsed,
+        "timed_out": timed_out,
+        "cancelled": cancelled,
+        "stderr_text": stderr_text,
+        "raw_preview": "".join(raw_chunks)[:600],
+        "channel": "webchannel",
+    }
+
+
+def read_macos_clipboard() -> str:
+    """读取 macOS 系统剪贴板内容（强制 UTF-8 容错解码，避免非文本剪贴板触发 UnicodeDecodeError）。"""
+    env = dict(os.environ)
+    env.setdefault("LANG", "en_US.UTF-8")
+    env.setdefault("LC_CTYPE", "en_US.UTF-8")
+    proc = subprocess.run(
+        ["pbpaste"],
+        capture_output=True,
+        env=env,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return ""
+    return proc.stdout.decode("utf-8", errors="replace")
+
+
+def write_macos_clipboard(text: str) -> bool:
+    """将文本写入 macOS 系统剪贴板（pbcopy）。"""
+    if sys.platform != "darwin":
+        return False
+    env = dict(os.environ)
+    env.setdefault("LANG", "en_US.UTF-8")
+    env.setdefault("LC_CTYPE", "en_US.UTF-8")
+    try:
+        proc = subprocess.run(
+            ["pbcopy"],
+            input=text.encode("utf-8"),
+            capture_output=True,
+            env=env,
+            check=False,
+        )
+        return proc.returncode == 0
+    except OSError:
+        return False
+
+
+def diagnose_cookie_failure(raw: str) -> str:
+    """针对解析失败生成无敏感值泄露的精准中文排障提示。"""
+    stripped = raw.strip()
+    if not stripped:
+        return "剪贴板为空，请先去浏览器 gemini.google.com 的 Network 面板右键请求选择 Copy -> Copy as cURL。"
+    curl_stripped = re.sub(r"^\s*[$%#>]\s+(?=curl\b)", "", stripped, flags=re.I)
+    if re.search(r"^\s*curl\b", curl_stripped, re.I):
+        host_match = re.search(r"(https?://[A-Za-z0-9.-]+(?::\d+)?)", curl_stripped, re.I)
+        host_desc = host_match.group(1) if host_match else "目标站点"
+        return (
+            f"检测到发往 {host_desc} 的 cURL 命令，但其中未包含 Cookie（`-b` 或 `-H 'cookie:'`）。"
+            "请改选发往 gemini.google.com 的主页面或接口请求再点 Copy -> Copy as cURL。"
+        )
+    if "fetch(" in stripped:
+        return (
+            "检测到浏览器 Copy as fetch 代码，Chrome 的 Copy as fetch 默认不包含 Cookie"
+            "（只有 credentials: include）。请改选 Copy -> Copy as cURL 或 Copy as fetch (Node.js)。"
+        )
+    if re.match(r"^(?:agx|agx)\b", stripped, re.I) or (len(stripped) <= 100 and "=" not in stripped):
+        preview = stripped if len(stripped) <= 60 else stripped[:57] + "..."
+        return (
+            f"当前输入内容是 {preview!r}（不是 Cookie）。"
+            "这通常是因为刚复制了终端命令覆盖了剪贴板；若处于监听模式，请保持终端不要关，切回浏览器重新右键点 Copy -> Copy as cURL。"
+        )
+    line_count = len(stripped.splitlines())
+    return (
+        f"未能从输入中解析出有效 Google 登录 Cookie（共 {len(stripped)} 字符 / {line_count} 行）。"
+        "请确认在已登录的 gemini.google.com 页面打开开发者工具 Network 面板，"
+        "选中发往 gemini.google.com 的请求，右键 Copy -> Copy as cURL。"
+    )
+
+
+def read_raw_cookie_source(args: argparse.Namespace, allow_clipboard: bool) -> str | None:
+    """按参数或系统剪贴板读取原始 Cookie/cURL 输入。"""
+    if args.file:
+        return Path(args.file).expanduser().read_text(encoding="utf-8")
+    if args.from_stdin:
+        return sys.stdin.read()
+    if args.cookie_text:
+        return args.cookie_text
+    if not sys.stdin.isatty():
+        return sys.stdin.read()
+    if allow_clipboard and sys.platform == "darwin":
+        return read_macos_clipboard()
+    print("请提供 Cookie 字符串、--file PATH 或 --from-stdin。", file=sys.stderr)
+    return None
+
+
+def save_cookie_and_report(raw: str, allow_non_google: bool = False) -> bool:
+    """清洗并校验后落盘 cookie.txt (0600)，不合法时不破坏现有 cookie.txt。"""
+    normalized = parse_cookie_input(raw)
+    if not normalized:
+        print(diagnose_cookie_failure(raw), file=sys.stderr)
+        return False
+
+    cookies = cookie_to_dict(normalized)
+    if not allow_non_google and not has_google_session_cookie(normalized):
+        keys_preview = ", ".join(list(cookies.keys())[:6])
+        print(
+            f"仅解析到非 Google 登录字段 ({keys_preview})，缺少 __Secure-1PSID / SAPISID 等核心会话 Cookie，"
+            "已保护原 cookie.txt 不被覆盖。请确认从已登录的 gemini.google.com 请求执行 Copy as cURL。",
+            file=sys.stderr,
+        )
+        return False
+
+    write_secret_file(COOKIE_FILE, normalized + "\n")
+    health = check_cookie_health(cookies)
+    print(f"已规范化并保存 {health['total_keys']} 个 Cookie 到 {COOKIE_FILE} (权限 0600)")
+    print(
+        f"核心登录 Cookie: {'完整' if health['core_ok'] else '缺少 ' + ', '.join(health['missing_core'])}"
+    )
+    print(
+        f"WebChannel 签名字段: "
+        f"{'可用 (' + health['sapisidhash_source'] + ')' if health['signing_ok'] else '缺少 ' + ', '.join(health['missing_signing'])}"
+    )
+    return True
+
+
+def _wait_for_clipboard_cookie(wait_seconds: int, require_new: bool = False) -> str | None:
+    """在 macOS 终端实时监听剪贴板，捕获到有效 Google Cookie 立即返回并打印进度与心跳。"""
+    current = read_macos_clipboard()
+    if not require_new:
+        parsed = parse_cookie_input(current)
+        if parsed and has_google_session_cookie(parsed):
+            print(
+                f"当前剪贴板已包含 Google 登录态 Cookie（共 {len(cookie_to_dict(parsed))} 个键），"
+                "正在保存并同步配置...",
+                flush=True,
+            )
+            return current
+        if current.strip():
+            if not parsed:
+                print(f"[当前剪贴板未命中] {diagnose_cookie_failure(current)}", flush=True)
+            else:
+                keys = list(cookie_to_dict(parsed).keys())
+                print(
+                    f"[当前剪贴板未命中] 仅提取到 {len(keys)} 个非登录键 ({', '.join(keys[:6])})，"
+                    "缺少 Google 登录核心 Cookie。",
+                    flush=True,
+                )
+
+    print("", flush=True)
+    print(f"正在实时监听剪贴板（最多等待 {wait_seconds} 秒，按 Ctrl+C 可随时取消）...", flush=True)
+    print("请切到浏览器已登录的 https://gemini.google.com/agent：", flush=True)
+    print("  1. 打开开发者工具 (Command + Option + I) -> 切到 Network 面板并刷新页面；", flush=True)
+    print("  2. 点击任意发往 gemini.google.com 的请求（如 agent 或 batchexecute）；", flush=True)
+    print("  3. 右键该请求 -> Copy -> Copy as cURL（复制完切回终端即自动开始同步）。", flush=True)
+
+    start_ts = time.monotonic()
+    deadline = start_ts + wait_seconds
+    last_seen = current
+    next_heartbeat = start_ts + 15.0
+
+    try:
+        while time.monotonic() < deadline:
+            time.sleep(0.4)
+            now = time.monotonic()
+            candidate = read_macos_clipboard()
+            if candidate == last_seen:
+                if now >= next_heartbeat:
+                    elapsed = int(now - start_ts)
+                    print(
+                        f"仍在等待剪贴板更新... ({elapsed}s / {wait_seconds}s，复制发往 gemini.google.com 的 Copy as cURL 后会自动继续)",
+                        flush=True,
+                    )
+                    next_heartbeat = now + 15.0
+                continue
+
+            last_seen = candidate
+            next_heartbeat = now + 15.0
+            if not candidate.strip():
+                continue
+
+            parsed_cand = parse_cookie_input(candidate)
+            if not parsed_cand:
+                print(
+                    f"[检测到剪贴板更新，长度 {len(candidate)}] {diagnose_cookie_failure(candidate)}",
+                    flush=True,
+                )
+                continue
+
+            cand_dict = cookie_to_dict(parsed_cand)
+            if not has_google_session_cookie(parsed_cand):
+                keys = list(cand_dict.keys())
+                print(
+                    f"[检测到剪贴板更新] 提取到 {len(keys)} 个 Cookie 键 ({', '.join(keys[:6])})，"
+                    "但缺少 Google 登录核心字段 (__Secure-1PSID / SAPISID 等)，"
+                    "请确认选的是发往 gemini.google.com 的已登录请求。",
+                    flush=True,
+                )
+                continue
+
+            print(
+                f"已捕获包含 Google 登录态的 Cookie（共 {len(cand_dict)} 个键），正在保存并同步配置...",
+                flush=True,
+            )
+            return candidate
+    except KeyboardInterrupt:
+        print("\n已取消剪贴板监听。", file=sys.stderr)
+        return None
+
+    print(
+        f"等待超时（{wait_seconds} 秒）：未在剪贴板检测到包含 Google 登录态的有效 Cookie/cURL。",
+        file=sys.stderr,
+    )
+    return None
+
+
+def cmd_set_cookie(args: argparse.Namespace) -> int:
+    """处理 set-cookie 子命令。"""
+    pal = get_palette(args)
+    raw = read_raw_cookie_source(args, allow_clipboard=False)
+    if raw is None or not save_cookie_and_report(raw, allow_non_google=args.allow_unauth):
+        return 1
+    detected_authuser = extract_authuser_from_raw(raw)
+    if args.sync:
+        print("")
+        state = perform_sync(
+            allow_unauth=args.allow_unauth,
+            show_secrets=args.show_secrets,
+            authuser_override=detected_authuser,
+            palette=pal,
+        )
+        if not state.get("logged_in") and not args.allow_unauth:
+            return 1
+    return 0
+
+
+def cmd_login(args: argparse.Namespace) -> int:
+    """一键自动扫描本地 Chrome 登录态（macOS/Linux 默认优先）或从剪贴板/文件导入 Cookie 并自动同步。"""
+    pal = get_palette(args)
+    import chrome_cookie as _cc
+
+    ucfg = _load_user_cfg()
+    auth_cfg = ucfg.get("auth") if isinstance(ucfg.get("auth"), dict) else {}
+
+    if getattr(args, "list_profiles", False):
+        raw_b = getattr(args, "browser", None) or str(auth_cfg.get("browser") or "auto")
+        if raw_b == "auto":
+            b_candidates = list(_cc.MACOS_BROWSERS if sys.platform == "darwin" else _cc.LINUX_BROWSERS)
+        else:
+            b_candidates = [raw_b]
+        found_total = 0
+        for b_name in b_candidates:
+            profs = _cc.discover_browser_profiles(b_name)
+            if not profs:
+                continue
+            found_total += len(profs)
+            print(pal.header(f"本机 {b_name} 可用 Profile 列表 ({len(profs)} 个)"))
+            for p in profs:
+                acct = f" ({mask_secret(p['user_name'], bool(args.show_secrets))})" if p["user_name"] else ""
+                print(f"  • {pal.model(p['profile_id']):16s}  {p['display_name']}{acct}")
+        if found_total == 0:
+            print(pal.warn(f"未在本机找到 {raw_b} 浏览器的 Profile 数据目录。"))
+            return 1
+        return 0
+
+    has_explicit_manual = bool(
+        args.file
+        or args.from_stdin
+        or args.cookie_text
+        or args.wait
+        or args.wait_new
+        or getattr(args, "clipboard", False)
+    )
+    want_chrome = bool(getattr(args, "chrome", False)) or (
+        not has_explicit_manual and _cc.is_supported_platform()
+    )
+
+    if want_chrome:
+        b_name = getattr(args, "browser", None) or str(auth_cfg.get("browser") or "auto")
+        prof_arg = getattr(args, "profile", None) or (str(auth_cfg.get("profile") or "").strip() or None)
+        cfg_auto_refresh = bool(auth_cfg.get("auto_refresh", True)) and not getattr(args, "no_auto_refresh", False)
+        try:
+            b_disp = "本地已安装的 Chromium 系" if b_name == "auto" else f"本机 {b_name} "
+            print(pal.meta(f"正在扫描{b_disp}浏览器的 Google 登录会话 (仅只读 .google.com 白名单键)..."), flush=True)
+            sessions = _cc.scan_chrome_google_sessions(browser=b_name, profile=prof_arg)
+            if not sessions:
+                raise RuntimeError(f"在 {b_name} 中未检测到已登录的 Google 会话 Cookie。")
+
+            for cand in sessions:
+                acct_hint = f" · {mask_secret(cand['user_name'], bool(args.show_secrets))}" if cand["user_name"] else ""
+                print(
+                    pal.meta(
+                        f"发现候选会话: {cand['browser']} / {cand['profile_id']} ({cand['display_name']}{acct_hint}, {cand['key_count']} 个键)，正在验证同步..."
+                    ),
+                    flush=True,
+                )
+                write_secret_file(COOKIE_FILE, cand["cookie_str"] + "\n")
+                state = perform_sync(
+                    allow_unauth=args.allow_unauth,
+                    show_secrets=args.show_secrets,
+                    authuser_override=args.authuser,
+                    palette=pal,
+                )
+                if state.get("logged_in") or args.allow_unauth:
+                    if cfg_auto_refresh:
+                        with _state_flock():
+                            disk = load_state() or state
+                            disk["cookie_source"] = {
+                                "mode": "chrome",
+                                "browser": cand["browser"],
+                                "profile_id": cand["profile_id"],
+                                "refreshed_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+                            }
+                            save_state(disk)
+                        print(
+                            pal.ok(
+                                f"已绑定本地 {cand['browser']} ({cand['profile_id']}) 自动无感续期：后续遇到 Cookie 轮换过期将后台自动重连。"
+                            )
+                        )
+                    return 0
+
+            if getattr(args, "chrome", False):
+                print(pal.error("已扫描所有候选 Chrome Profile，但均未处于有效的 Gemini 登录状态。"), file=sys.stderr)
+                return 1
+            print(pal.warn("本地 Chrome 会话未处于有效登录态，自动回退至剪贴板 Copy as cURL 模式...\n"), flush=True)
+        except Exception as exc:  # noqa: BLE001
+            if getattr(args, "chrome", False):
+                print(pal.error(f"扫描本地浏览器 Cookie 失败: {exc}"), file=sys.stderr)
+                return 1
+            print(pal.warn(f"自动扫描本地 Chrome 未命中 ({exc})，已回退至剪贴板捕获模式...\n"), flush=True)
+
+    has_explicit_source = bool(args.file or args.from_stdin or args.cookie_text)
+    interactive_clipboard = not has_explicit_source and sys.stdin.isatty() and sys.platform == "darwin"
+
+    if args.wait or args.wait_new:
+        if sys.platform != "darwin":
+            print("--wait 剪贴板监听模式仅支持 macOS；请改用 --chrome、--from-stdin 或 --file。", file=sys.stderr)
+            return 1
+        raw = _wait_for_clipboard_cookie(args.wait_seconds, require_new=bool(args.wait_new))
+    elif interactive_clipboard and not args.no_wait:
+        raw = _wait_for_clipboard_cookie(args.wait_seconds, require_new=False)
+    else:
+        raw = read_raw_cookie_source(args, allow_clipboard=True)
+
+    if raw is None or not save_cookie_and_report(raw, allow_non_google=args.allow_unauth):
+        return 1
+
+    detected_authuser = args.authuser if args.authuser is not None else extract_authuser_from_raw(raw)
+    print("", flush=True)
+    state = perform_sync(
+        allow_unauth=args.allow_unauth,
+        show_secrets=args.show_secrets,
+        authuser_override=detected_authuser,
+        palette=pal,
+    )
+    if state.get("logged_in"):
+        with _state_flock():
+            disk = load_state() or state
+            disk["cookie_source"] = {"mode": "manual", "refreshed_at": time.strftime("%Y-%m-%d %H:%M:%S")}
+            save_state(disk)
+    if not state.get("logged_in") and not args.allow_unauth:
+        print(
+            "警告: 已保存 Cookie，但服务端判定当前会话未登录或已过期。"
+            "请确认浏览器已登录 https://gemini.google.com/agent 后重新运行 `agx login`。",
+            file=sys.stderr,
+        )
+        return 1
+    return 0
+
+
+def cmd_sync(args: argparse.Namespace) -> int:
+    """处理 sync 子命令。"""
+    pal = get_palette(args)
+    cookie_path = Path(args.cookie_file).expanduser() if args.cookie_file else None
+    state = perform_sync(
+        cookie_file=cookie_path,
+        allow_unauth=args.allow_unauth,
+        show_secrets=args.show_secrets,
+        authuser_override=args.authuser,
+        palette=pal,
+    )
+    if not state.get("logged_in") and not args.allow_unauth:
+        return 1
+    return 0
+
+
+def _resolve_default_model_label(defaults: dict[str, str], state: dict[str, Any]) -> str:
+    try:
+        m_cat, _, m_id = resolve_model_spec(defaults["model"], defaults["mode_id"], state)
+        return format_model_display(m_cat, m_id, state)
+    except ValueError:
+        return defaults["model"]
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    """查看本地缓存的登录状态、Cookie 健康度、默认配置与最近会话（默认零网络开销）。"""
+    pal = get_palette(args)
+    if args.verify:
+        state = perform_sync(
+            allow_unauth=args.allow_unauth,
+            show_secrets=args.show_secrets,
+            palette=pal,
+        )
+        return 0 if state.get("logged_in") or args.allow_unauth else 1
+
+    state = load_state()
+    cookie_str = load_cookie()
+    cookies = cookie_to_dict(cookie_str)
+    health = check_cookie_health(cookies)
+    defaults = get_effective_defaults(state)
+    default_model_label = _resolve_default_model_label(defaults, state)
+
+    print(pal.header("agx 本地状态"))
+    print(f"Cookie 文件: {COOKIE_FILE} ({pal.ok('存在') if COOKIE_FILE.exists() else pal.warn('不存在')})")
+    print(
+        f"Cookie 状态: 共 {health['total_keys']} 个键 | "
+        f"核心登录={pal.ok('完整') if health['core_ok'] else pal.warn('不完整')} | "
+        f"WebChannel签名={pal.ok('可用') if health['signing_ok'] else pal.warn('不可用')}"
+    )
+    if not state.get("synced_at"):
+        print(pal.warn("同步缓存: 尚未初始化（请运行 `agx login` 完成首次同步）"))
+        print(
+            f"默认配置: 模型={pal.model(default_model_label)} | input={defaults['model']} | "
+            f"mode_id={defaults['mode_id'] or '(自动)'} | "
+            f"effort={defaults['effort']} | mode={defaults['mode']} | feature={defaults['feature_mode']}"
+        )
+        return 0
+
+    logged_in = bool(state.get("logged_in"))
+    print(f"上次同步: {pal.meta(str(state.get('synced_at', '')))} | 登录状态: {pal.ok('已登录') if logged_in else pal.warn('未登录')}")
+    if state.get("email") or state.get("gaia_id"):
+        print(
+            f"账号标识: email={mask_secret(state.get('email', ''), args.show_secrets)} | "
+            f"authuser={state.get('authuser', '0')} | rpc_prefix={state.get('rpc_prefix', DEFAULT_RPC_PREFIX)}"
+        )
+    print(
+        f"默认配置: 模型={pal.model(default_model_label)} | input={defaults['model']} | "
+        f"mode_id={defaults['mode_id'] or '(自动)'} | "
+        f"effort={defaults['effort']} | mode={defaults['mode']} | feature={defaults['feature_mode']}"
+    )
+    last_conv = state.get("last_conversation")
+    if isinstance(last_conv, dict) and last_conv.get("conversationId"):
+        print(
+            f"最近会话: {pal.meta('conversationId=' + str(last_conv.get('conversationId')))} | "
+            f"{pal.meta('parentRequestId=' + str(last_conv.get('parentRequestId', '-')))} | "
+            f"{pal.meta('parentResponseId=' + str(last_conv.get('parentResponseId', '-')))}"
+        )
+    else:
+        print(f"最近会话: {pal.meta('(无)')}")
+    return 0
+
+
+def cmd_models(args: argparse.Namespace) -> int:
+    """查看实时账号可用模型（如 4 Carbon / 4 Neon / 4 Hydrogen）、默认配置与全部参数表。"""
+    pal = get_palette(args)
+    cookie_str = load_cookie()
+    state = load_state()
+    if not state.get("synced_at"):
+        state = perform_sync(allow_unauth=args.allow_unauth, palette=pal)
+        print("")
+    elif args.refresh or not state.get("available_models"):
+        models = fetch_available_models(
+            cookie_str=cookie_str,
+            bl=str(state.get("bl") or DEFAULT_BL),
+            f_sid=str(state.get("f_sid") or ""),
+            snlm0e=str(state.get("snlm0e") or ""),
+            rpc_prefix=str(state.get("rpc_prefix") or DEFAULT_RPC_PREFIX),
+        )
+        if models:
+            state["available_models"] = models
+            save_state(state)
+
+    defaults = get_effective_defaults(state)
+    models = state.get("available_models", [])
+    default_model_label = _resolve_default_model_label(defaults, state)
+
+    print(pal.header("当前默认配置 (用 `agx use ...` 修改)"))
+    print(
+        f"  模型={pal.model(default_model_label)} | input={defaults['model']} | "
+        f"mode_id={defaults['mode_id'] or '(自动)'} | "
+        f"effort={defaults['effort']} | mode={defaults['mode']} | feature={defaults['feature_mode']}"
+    )
+
+    print("")
+    if isinstance(models, list) and models:
+        print(pal.header(f"当前账号实时可用模型 (otAQ7b, 共 {len(models)} 个)"))
+        for item in models:
+            disp = model_display_name_from_record(item)
+            aliases = model_short_aliases(item)
+            alias_str = f"-m {' / '.join(aliases)}" if aliases else ""
+            cat_tag = item.get("mode_category") or "UNSPECIFIED"
+            mid = item.get("id", "")
+            print(f"  - {pal.model(f'{disp:14s}')}  {pal.ok(f'{alias_str:24s}')}  {pal.meta(f'[{mid} | {cat_tag}]')}")
+    else:
+        print(pal.warn("当前未获取到账号实时模型列表，可运行 `agx sync` 刷新。"))
+
+    cat_to_live_names: dict[str, list[str]] = {}
+    if isinstance(models, list):
+        for item in models:
+            if isinstance(item, dict) and item.get("mode_category"):
+                cat_to_live_names.setdefault(str(item["mode_category"]), []).append(
+                    model_display_name_from_record(item)
+                )
+
+    print("")
+    print(pal.header("支持的 --model / -m 模型类别别名（含真实模型代号直选）"))
+    for alias, (enum_name, proto_num) in MODE_CATEGORY_SPECS.items():
+        live_names = cat_to_live_names.get(enum_name, [])
+        live_suffix = f"  当前账号: {', '.join(live_names)}" if live_names else ""
+        print(
+            f"  - {alias:14s} -> {enum_name} (525001261.field 15 = {proto_num})"
+            f"{pal.model(live_suffix)}"
+        )
+
+    print("")
+    print(pal.header("支持的 --effort / -e 思考强度档位"))
+    for alias, (enum_name, proto_num) in EFFORT_SPECS.items():
+        print(f"  - {alias:14s} -> {enum_name} (525001261.field 16 = {proto_num})")
+    return 0
+
+
+def cmd_use(args: argparse.Namespace) -> int:
+    """设置或重置持久化的默认模型、effort、传输模式与 Agent 子模式。"""
+    pal = get_palette(args)
+    state = load_state()
+
+    if args.reset:
+        with _state_flock():
+            state = load_state()
+            state.pop("defaults", None)
+            save_state(state)
+            save_env_file(state)
+        try:
+            import user_config as _uc
+
+            _uc.clear_disk_defaults_keys(None)
+        except Exception:  # noqa: BLE001
+            pass
+        eff = get_effective_defaults(state)
+        label = _resolve_default_model_label(eff, state)
+        print(
+            f"{pal.ok('已重置为内置默认配置:')} 模型={pal.model(label)} | "
+            f"effort={eff['effort']} | mode={eff['mode']} | feature={eff['feature_mode']}"
+        )
+        return 0
+
+    saved = dict(state.get("defaults", {})) if isinstance(state.get("defaults"), dict) else {}
+    changed = False
+    touched_keys: set[str] = set()
+
+    if args.model is not None or args.mode_id is not None:
+        m_val = args.model if args.model is not None else saved.get("model", BUILTIN_DEFAULTS["model"])
+        if args.mode_id is not None:
+            id_val = "" if args.mode_id.strip().lower() in ("", "auto", "none", "clear") else args.mode_id.strip()
+        elif args.model is not None:
+            id_val = ""
+        else:
+            id_val = saved.get("mode_id", "")
+
+        resolve_model_spec(m_val, id_val, state)
+        if args.model is not None:
+            saved["model"] = args.model.strip()
+            touched_keys.add("model")
+        saved["mode_id"] = id_val
+        touched_keys.add("mode_id")
+        changed = True
+
+    if args.effort is not None:
+        resolve_effort_spec(args.effort)
+        saved["effort"] = args.effort.strip()
+        touched_keys.add("effort")
+        changed = True
+
+    if args.mode is not None:
+        saved["mode"] = args.mode
+        touched_keys.add("mode")
+        changed = True
+
+    if args.feature_mode is not None:
+        saved["feature_mode"] = args.feature_mode
+        touched_keys.add("feature_mode")
+        changed = True
+
+    if args.routing_variant_id is not None:
+        saved["routing_variant_id"] = args.routing_variant_id.strip()
+        touched_keys.add("routing_variant_id")
+        changed = True
+
+    if changed:
+        with _state_flock():
+            fresh_st = load_state()
+            fresh_saved = dict(fresh_st.get("defaults", {})) if isinstance(fresh_st.get("defaults"), dict) else {}
+            for tk in touched_keys:
+                if tk in saved:
+                    fresh_saved[tk] = saved[tk]
+            fresh_st["defaults"] = fresh_saved
+            save_state(fresh_st)
+            save_env_file(fresh_st)
+            state = fresh_st
+        try:
+            import user_config as _uc
+
+            _uc.clear_disk_defaults_keys(touched_keys)
+        except Exception:  # noqa: BLE001
+            pass
+
+    eff = get_effective_defaults(state)
+    label = _resolve_default_model_label(eff, state)
+    prefix = pal.ok("已更新默认配置:") if changed else pal.header("当前默认配置:")
+    print(
+        f"{prefix} 模型={pal.model(label)} | input={eff['model']} | "
+        f"mode_id={eff['mode_id'] or '(自动)'} | "
+        f"effort={eff['effort']} | mode={eff['mode']} | feature={eff['feature_mode']}"
+    )
+    return 0
+
+
+def cmd_chat(args: argparse.Namespace) -> int:
+    """处理 chat 子命令（支持直接传提示词或 `-`/`--interactive` 进入交互模式）。"""
+    if getattr(args, "interactive", False):
+        return cmd_repl(args)
+    pal = get_palette(args)
+    output_fmt = str(getattr(args, "output_format", "text") or "text").lower()
+    is_structured_out = output_fmt in ("json", "ndjson")
+
+    prompt = args.prompt
+    raw_conv_arg = getattr(args, "conversation_id", None)
+    # 解歧 `agx chat -r "提示词"`：当 -r (nargs='?') 误吞了唯一位置提示词且并非会话标识时自动回填
+    if (
+        prompt is None
+        and isinstance(raw_conv_arg, str)
+        and raw_conv_arg
+        and raw_conv_arg != "__PICK__"
+        and not raw_conv_arg.startswith("__PICK__:")
+        and sys.stdin.isatty()
+    ):
+        import interactive_support as _isup
+
+        if not _isup.is_direct_conversation_ref(raw_conv_arg):
+            prompt = raw_conv_arg
+            args.prompt = prompt
+            args.conversation_id = "__PICK__"
+            raw_conv_arg = "__PICK__"
+
+    if prompt is None or prompt == "-":
+        if sys.stdin.isatty():
+            print("请提供提示词，例如: agx chat \"你好\"，或通过管道传入。", file=sys.stderr)
+            return 1
+        prompt = sys.stdin.read().strip()
+    if not prompt:
+        print("提示词不能为空。", file=sys.stderr)
+        return 1
+
+    cookie_str = load_cookie()
+    state = load_state()
+    if (not cookie_str or not state.get("logged_in")) and not args.allow_unauth and sys.stdin.isatty():
+        try:
+            import chrome_cookie as _cc
+
+            ok_boot, boot_ck, boot_st = _cc.bootstrap_chrome_login(palette=pal, quiet=is_structured_out)
+            if ok_boot:
+                cookie_str, state = boot_ck, boot_st
+        except Exception:  # noqa: BLE001
+            pass
+
+    if args.auto_sync or not state.get("synced_at"):
+        state = perform_sync(allow_unauth=args.allow_unauth, palette=pal, quiet=is_structured_out)
+        if not is_structured_out:
+            print("")
+
+    if not state.get("logged_in") and not args.allow_unauth:
+        print(
+            "当前状态为未登录。请先运行 `agx login` 自动连接本机 Chrome（或从剪贴板导入），"
+            "或传入 --allow-unauth 仅做协议层探活。",
+            file=sys.stderr,
+        )
+        return 1
+
+    if getattr(args, "conversation_id", None):
+        try:
+            import interactive_support as _isup
+
+            conv_target = str(args.conversation_id)
+            if conv_target == "__PICK__" or conv_target.startswith("__PICK__:"):
+                if not sys.stdin.isatty() or is_structured_out:
+                    print(
+                        pal.error("非交互模式或 JSON 输出下 `-r/--resume` 必须显式指定会话 ID、网页 URL 或分享短链。"),
+                        file=sys.stderr,
+                    )
+                    return 1
+                pick_q = conv_target.split(":", 1)[1] if ":" in conv_target else ""
+                chosen_cid = _isup.run_conversation_picker_cli(state, cookie_str, pal, query=pick_q)
+                if not chosen_cid:
+                    print(pal.warn("已取消选择历史会话。"), file=sys.stderr)
+                    return 1
+                conv_target = chosen_cid
+
+            need_turns = not (getattr(args, "parent_request_id", None) and getattr(args, "parent_response_id", None))
+            resolved = _isup.resolve_conversation_target(
+                conv_target,
+                state,
+                cookie_str,
+                load_turns=need_turns,
+                history_limit=4,
+            )
+            args.conversation_id = resolved["conversation_id"]
+            if not getattr(args, "parent_request_id", None) and resolved.get("parent_request_id"):
+                args.parent_request_id = resolved["parent_request_id"]
+            if not getattr(args, "parent_response_id", None) and resolved.get("parent_response_id"):
+                args.parent_response_id = resolved["parent_response_id"]
+            if resolved.get("source") != "direct_id" and not is_structured_out:
+                title_part = f" ({resolved['title']})" if resolved.get("title") else ""
+                print(pal.meta(f"已定位历史会话: {args.conversation_id}{title_part}"), flush=True)
+        except Exception as exc:  # noqa: BLE001
+            print(pal.error(f"解析目标会话失败: {exc}"), file=sys.stderr)
+            return 1
+
+    try:
+        import interactive_support as _isup
+
+        prompt, attached_files = _isup.expand_at_file_references(prompt)
+        if attached_files and not is_structured_out:
+            names = ", ".join(f"{x['ref']} ({x['bytes']}B)" for x in attached_files)
+            print(pal.meta(f"已内联本地文件: {names}"), flush=True)
+    except Exception as exc:  # noqa: BLE001
+        print(pal.error(f"读取 @file 附件失败: {exc}"), file=sys.stderr)
+        return 1
+
+    defaults = get_effective_defaults(state)
+    transport = args.mode if args.mode is not None else defaults["mode"]
+
+    if output_fmt in ("json", "ndjson"):
+        emitted_text = ""
+        seen_thoughts: set[str] = set()
+        seen_statuses: set[str] = set()
+
+        def _ndjson_frame(snap: dict[str, Any], _raw: dict[str, Any]) -> None:
+            nonlocal emitted_text
+            if output_fmt != "ndjson":
+                return
+            for th in snap.get("thoughts") or []:
+                s = str(th).strip()
+                if s and s not in seen_thoughts:
+                    seen_thoughts.add(s)
+                    print(json.dumps({"event": "thought", "text": s}, ensure_ascii=False), flush=True)
+            for st in snap.get("status_updates") or []:
+                s = str(st).strip()
+                if s and s not in seen_statuses:
+                    seen_statuses.add(s)
+                    print(json.dumps({"event": "status", "text": s}, ensure_ascii=False), flush=True)
+            cur_t = str(snap.get("text") or "")
+            if cur_t and len(cur_t) > len(emitted_text):
+                delta = cur_t[len(emitted_text):] if cur_t.startswith(emitted_text) else cur_t
+                emitted_text = cur_t
+                print(json.dumps({"event": "text_delta", "delta": delta}, ensure_ascii=False), flush=True)
+
+        conv_id_arg = str(getattr(args, "conversation_id", None) or "")
+        parent_req_arg = str(getattr(args, "parent_request_id", None) or "")
+        parent_resp_arg = str(getattr(args, "parent_response_id", None) or "")
+        if getattr(args, "cont", False) and not conv_id_arg:
+            last = state.get("last_conversation", {})
+            if isinstance(last, dict):
+                conv_id_arg = str(last.get("conversationId") or "")
+                parent_req_arg = parent_req_arg or str(last.get("parentRequestId") or "")
+                parent_resp_arg = parent_resp_arg or str(last.get("parentResponseId") or "")
+
+        res = stream_gemini_turn(
+            prompt,
+            state,
+            cookie_str,
+            model=getattr(args, "model", None),
+            mode_id=getattr(args, "mode_id", None),
+            effort=getattr(args, "effort", None),
+            transport=transport,
+            feature_mode=getattr(args, "feature_mode", None),
+            routing_variant_id=getattr(args, "routing_variant_id", None),
+            conversation_id=conv_id_arg,
+            parent_request_id=parent_req_arg,
+            parent_response_id=parent_resp_arg,
+            dm=bool(getattr(args, "dm", False)),
+            timeout=int(getattr(args, "timeout", None) or _get_effective_stream_timeout()),
+            allow_unauth=bool(getattr(args, "allow_unauth", False)),
+            persist_conversation=True,
+            on_frame=_ndjson_frame if output_fmt == "ndjson" else None,
+        )
+        summary = res.get("summary") or {}
+        raw_ans = str(summary.get("text") or "")
+        disp_ans = str(summary.get("display_text") if summary.get("display_text") is not None else raw_ans)
+        payload = {
+            "event": "final" if output_fmt == "ndjson" else None,
+            "ok": bool(res.get("ok")),
+            "http_status": res.get("http_status") or "",
+            "channel": res.get("channel") or transport,
+            "elapsed": round(float(res.get("elapsed") or 0.0), 3),
+            "telemetry": res.get("telemetry") or summary.get("telemetry") or {},
+            "model": summary.get("modelAttributionName") or (res.get("meta") or {}).get("model_display") or "",
+            "conversation_id": summary.get("conversationId") or "",
+            "request_id": summary.get("requestId") or "",
+            "response_id": summary.get("responseId") or "",
+            "text": raw_ans,
+            "display_text": disp_ans,
+            "thoughts": list(summary.get("thoughts") or []),
+            "status_updates": list(summary.get("status_updates") or []),
+            "code_blocks": extract_code_blocks(raw_ans),
+            "interactive_prompts": list(summary.get("interactive_prompts") or []),
+            "errors": list(summary.get("errors") or []),
+            "timed_out": bool(res.get("timed_out")),
+        }
+        if output_fmt == "json":
+            payload.pop("event", None)
+        print(json.dumps(payload, ensure_ascii=False, indent=None if output_fmt == "ndjson" else 2), flush=True)
+        return 0 if payload["ok"] else 1
+
+    cur_prompt = prompt
+    chrome_turn_retried = False
+    while True:
+        result_out: dict[str, Any] = {}
+        if transport == "http":
+            rc = chat_http_mode(cur_prompt, args, state, cookie_str, result_out=result_out)
+        else:
+            rc = chat_webchannel_mode(cur_prompt, args, state, cookie_str, result_out=result_out)
+        summary = result_out.get("summary") if isinstance(result_out, dict) else None
+        if (
+            rc != 0
+            and not chrome_turn_retried
+            and not args.allow_unauth
+            and isinstance(summary, dict)
+            and _has_auth_expiry_error(summary, "")
+        ):
+            try:
+                import chrome_cookie as _cc
+
+                ref_ok, new_ck, new_st = _cc.try_auto_refresh_from_chrome(state)
+                if ref_ok and new_ck:
+                    chrome_turn_retried = True
+                    cookie_str = new_ck
+                    state.update(new_st)
+                    print(pal.ok("[自动续期] 已从本机 Chrome 刷新最新会话 Cookie，正在自动重试..."), flush=True)
+                    continue
+            except Exception:  # noqa: BLE001
+                pass
+        if rc != 0 or not isinstance(summary, dict) or not sys.stdin.isatty() or getattr(args, "raw", False):
+            return rc
+        prompts = summary.get("interactive_prompts") or []
+        try:
+            import interactive_support as _isup
+
+            if not _isup.has_blocking_prompt(prompts):
+                return rc
+            chosen_reply = _isup.run_interactive_picker_cli(prompts, pal, only_blocking=True)
+        except Exception:  # noqa: BLE001
+            return rc
+        if not chosen_reply:
+            return rc
+        if summary.get("conversationId"):
+            args.conversation_id = str(summary["conversationId"])
+        if summary.get("requestId"):
+            args.parent_request_id = str(summary["requestId"])
+        if summary.get("responseId"):
+            args.parent_response_id = str(summary["responseId"])
+        args.cont = False
+        cur_prompt = chosen_reply
+        print(pal.accent(f"\n❯ 已提交选择，正在继续对话…\n"), flush=True)
+
+
+def parse_maziqc_conversations(parsed: Any) -> tuple[list[dict[str, Any]], str]:
+    """对齐 vLefie.js _.ayc / _.kle：解析 MaZiqc 会话列表（field 3 -> index 2，仅当长度 <= 2 时回退 index 0）。"""
+    if not isinstance(parsed, list):
+        return [], ""
+
+    next_page_token = str(parsed[1]) if len(parsed) > 1 and isinstance(parsed[1], str) else ""
+    raw_convs: Any = None
+    if len(parsed) > 2:
+        raw_convs = parsed[2] if isinstance(parsed[2], list) else []
+    elif len(parsed) > 0 and isinstance(parsed[0], list):
+        raw_convs = parsed[0]
+
+    convs: list[dict[str, Any]] = []
+    if isinstance(raw_convs, list):
+        for item in raw_convs:
+            if not isinstance(item, list) or not item:
+                continue
+            cid = str(item[0] or "").strip() if len(item) > 0 else ""
+            title = str(item[1] or "").strip() if len(item) > 1 and item[1] is not None else "(无标题)"
+            pinned = bool(item[2]) if len(item) > 2 and item[2] is not None else False
+            if cid:
+                convs.append({"id": cid, "title": title or "(无标题)", "pinned": pinned})
+    return convs, next_page_token
+
+
+def cmd_list(args: argparse.Namespace) -> int:
+    """处理 list 子命令：调用 batchexecute MaZiqc 列出 Agent 会话（或 --all 全部会话，含置顶会话）。"""
+    pal = get_palette(args)
+    cookie_str = load_cookie()
+    state = load_state()
+    if (not cookie_str or not state.get("logged_in")) and not args.allow_unauth and sys.stdin.isatty():
+        try:
+            import chrome_cookie as _cc
+
+            ok_b, boot_ck, boot_st = _cc.bootstrap_chrome_login(palette=pal, quiet=False)
+            if ok_b:
+                cookie_str, state = boot_ck, boot_st
+                print("")
+        except Exception:  # noqa: BLE001
+            pass
+
+    if not state.get("synced_at") and (cookie_str or args.allow_unauth):
+        state = perform_sync(allow_unauth=args.allow_unauth, palette=pal)
+        print("")
+
+    if not state.get("logged_in") and not args.allow_unauth:
+        print("当前状态为未登录，请先执行 `agx login` 或加 --allow-unauth 探活。", file=sys.stderr)
+        return 1
+
+    import interactive_support as _isup
+
+    res = _isup.fetch_account_conversations(
+        state,
+        cookie_str,
+        limit=args.limit,
+        include_all=bool(args.all),
+        timeout=20,
+        allow_interactive_bootstrap=(not args.allow_unauth and sys.stdin.isatty()),
+    )
+    http_status = str(res.get("http_status") or "000")
+    print(f"{pal.meta('HTTP 状态:')} {pal.ok(http_status) if http_status == '200' else pal.error(http_status)}")
+    if res.get("refreshed_from_chrome"):
+        print(pal.ok("检测到旧 Cookie 已轮换，已自动从本机 Chrome 刷新登录态。"))
+    if res.get("auth_expired") and not args.allow_unauth:
+        print(
+            pal.error("当前 Google 登录 Cookie 已过期失效，MaZiqc 未返回会话。")
+            + pal.warn("（请执行一次 `agx login` 自动连接本机 Chrome）"),
+            file=sys.stderr,
+        )
+        return 1
+
+    convs = list(res.get("conversations") or [])
+    next_token = str(res.get("next_page_token") or "")
+    label = "全部会话" if args.all else "Agent 会话"
+    print(pal.header(f"获取到 {label} 列表 ({len(convs)} 条):"))
+    for item in convs:
+        pin_tag = pal.warn(" [置顶]") if item.get("pinned") else ""
+        print(f"  - {pal.meta(item['id'])}: {item['title']}{pin_tag}")
+    if next_token:
+        print(pal.meta(f"  (还有更多会话，nextPageToken={mask_secret(next_token, False)})"))
+    return 0 if http_status == "200" else 1
+
+
+REPL_EFFORT_CYCLE = ("auto", "low", "medium", "high", "max")
+REPL_THINK_CYCLE = ("expanded", "compact", "off")
+REPL_MARKDOWN_CYCLE = ("auto", "plain", "raw")
+REPL_SLASH_COMMANDS: tuple[tuple[str, str], ...] = (
+    ("/help", "查看交互命令与快捷键帮助"),
+    ("/model", "查看或切换模型（如 /model carbon）"),
+    ("/m", "/model 的简写"),
+    ("/effort", "查看或切换思考强度（auto/low/medium/high/max）"),
+    ("/e", "/effort 的简写"),
+    ("/think", "切换思考显示（expanded/compact/off）"),
+    ("/thinking", "/think 的别名"),
+    ("/markdown", "切换排版模式（auto/plain/raw）"),
+    ("/md", "/markdown 的简写"),
+    ("/mode", "切换传输通道（http/webchannel）"),
+    ("/feature", "切换 Agent 子模式（auto/remy/janus/vesper/chat）"),
+    ("/gateway", "Vertex AI 网关控制（start/stop/status/key/snippet/copy）"),
+    ("/gw", "/gateway 的简写"),
+    ("/key", "查看或生成 Vertex AI 网关 API Key"),
+    ("/copy", "复制最近一次回复，或 /copy <编号|code> 复制指定代码块"),
+    ("/export", "将当前会话导出为本地 Markdown 文件（如 /export ./note.md）"),
+    ("/new", "清空会话坐标，开启全新对话"),
+    ("/continue", "恢复最近会话，或接续指定会话ID/网页URL/分享链接"),
+    ("/resume", "/continue 的别名"),
+    ("/pick", "打开或按编号选择最近一轮的交互选项/确认卡片"),
+    ("/save", "将当前模型与 effort 保存为全局默认"),
+    ("/models", "列出当前账号实时可用模型"),
+    ("/status", "查看当前交互状态与会话信息"),
+    ("/history", "查看本轮交互提问历史"),
+    ("/list", "从服务端拉取近期 Agent 会话列表"),
+    ("/sync", "重新抓取页面配置、XSRF 与实时模型"),
+    ("/clear", "清屏并重绘欢迎卡片"),
+    ("/exit", "退出交互模式"),
+    ("/quit", "退出交互模式"),
+    ("/q", "退出交互模式"),
+)
+KNOWN_SUBCOMMANDS = frozenset({
+    "login",
+    "set-cookie",
+    "sync",
+    "status",
+    "models",
+    "use",
+    "config",
+    "chat",
+    "list",
+    "resume",
+    "mcp-serve",
+    "mcp-http",
+    "_mcp-worker",
+    "repl",
+    "tui",
+    "gateway",
+    "gw",
+    "serve",
+    "connect",
+    "launch",
+    "wrap",
+    "mcp-agent",
+})
+
+
+def _ensure_history_file() -> None:
+    """安全初始化或收紧 REPL 历史文件权限为 0600。"""
+    REPL_HISTORY_FILE.parent.mkdir(parents=True, exist_ok=True)
+    if not REPL_HISTORY_FILE.exists():
+        write_secret_file(REPL_HISTORY_FILE, "")
+    else:
+        os.chmod(REPL_HISTORY_FILE, 0o600)
+
+
+def _unwrap_multiline_input(raw_text: str) -> str:
+    """剥离多行块包裹的成对三引号（若存在）。"""
+    stripped = raw_text.strip()
+    if stripped.startswith('"""') and stripped.endswith('"""') and len(stripped) >= 6:
+        inner = stripped[3:-3]
+        if inner.startswith("\n"):
+            inner = inner[1:]
+        if inner.endswith("\n"):
+            inner = inner[:-1]
+        return inner
+    return raw_text
+
+
+class ReplSession:
+    """Claude Code 风格交互式 REPL 会话状态容器与斜杠命令路由器。"""
+
+    def __init__(
+        self,
+        args: argparse.Namespace,
+        state: dict[str, Any],
+        cookie_str: str,
+        pal: AnsiPalette,
+    ) -> None:
+        self.args = args
+        self.state = state
+        self.cookie_str = cookie_str
+        self.pal = pal
+        self.color_mode = getattr(args, "color", "auto") or "auto"
+
+        defaults = get_effective_defaults(state)
+        self.model: str = args.model if getattr(args, "model", None) is not None else defaults["model"]
+        if getattr(args, "mode_id", None) is not None:
+            raw_mid = str(args.mode_id).strip()
+            self.mode_id = "" if raw_mid.lower() in ("", "auto", "none", "clear") else raw_mid
+        elif getattr(args, "model", None) is not None:
+            self.mode_id = ""
+        else:
+            self.mode_id = defaults["mode_id"]
+
+        self.effort: str = args.effort if getattr(args, "effort", None) is not None else defaults["effort"]
+        self.mode: str = args.mode if getattr(args, "mode", None) is not None else defaults["mode"]
+        self.feature_mode: str = (
+            args.feature_mode if getattr(args, "feature_mode", None) is not None else defaults["feature_mode"]
+        )
+        self.routing_variant_id: str = (
+            args.routing_variant_id
+            if getattr(args, "routing_variant_id", None) is not None
+            else defaults["routing_variant_id"]
+        )
+        self.thinking_mode: str = getattr(args, "think", "expanded") or "expanded"
+        self.markdown_mode: str = getattr(args, "markdown", "auto") or "auto"
+        self.timeout: int = int(getattr(args, "timeout", None) or _get_effective_stream_timeout())
+        self.no_stream: bool = bool(getattr(args, "no_stream", False))
+        self.allow_unauth: bool = bool(getattr(args, "allow_unauth", False))
+
+        self.conv_id: str = str(getattr(args, "conversation_id", None) or "")
+        self.parent_req_id: str = str(getattr(args, "parent_request_id", None) or "")
+        self.parent_resp_id: str = str(getattr(args, "parent_response_id", None) or "")
+        self.last_prompts: list[dict[str, Any]] = []
+        if self.conv_id == "__PICK__" or self.conv_id.startswith("__PICK__:"):
+            pick_q = self.conv_id.split(":", 1)[1] if ":" in self.conv_id else ""
+            self.conv_id = ""
+            try:
+                import interactive_support as _isup
+
+                chosen_cid = _isup.run_conversation_picker_cli(self.state, self.cookie_str, pal, query=pick_q)
+                if chosen_cid:
+                    self._attach_conversation_target(chosen_cid, print_history=True)
+            except Exception as exc:  # noqa: BLE001
+                print(pal.error(f"拉取历史会话失败: {exc}\n"))
+        elif self.conv_id:
+            self._attach_conversation_target(self.conv_id, print_history=True)
+        elif getattr(args, "cont", False):
+            last = state.get("last_conversation", {})
+            if isinstance(last, dict) and last.get("conversationId"):
+                self.conv_id = str(last["conversationId"])
+                self.parent_req_id = str(last.get("parentRequestId") or "")
+                self.parent_resp_id = str(last.get("parentResponseId") or "")
+            else:
+                print(pal.warn("提示: 本地尚无历史会话记录，已自动开启新会话。"))
+
+        self.turns: list[dict[str, Any]] = []
+        self.last_answer_text: str = ""
+
+    def _attach_conversation_target(self, target: str, *, print_history: bool = True) -> bool:
+        """解析任意会话 ID / URL / 分享短链，加载末轮父坐标并可选回放最近历史与交互卡片。"""
+        pal = self.pal
+        try:
+            import interactive_support as _isup
+
+            resolved = _isup.resolve_conversation_target(
+                target,
+                self.state,
+                self.cookie_str,
+                load_turns=True,
+                history_limit=6,
+            )
+        except Exception as exc:  # noqa: BLE001
+            print(pal.error(f"加载目标会话失败: {exc}\n"))
+            return False
+
+        self.conv_id = str(resolved["conversation_id"])
+        if resolved.get("parent_request_id"):
+            self.parent_req_id = str(resolved["parent_request_id"])
+        if resolved.get("parent_response_id"):
+            self.parent_resp_id = str(resolved["parent_response_id"])
+
+        turns = resolved.get("turns") or []
+        title_part = f" · {resolved['title']}" if resolved.get("title") else ""
+        print(f"{pal.ok('✓')} 已接续会话: {pal.model(self.conv_id)}{title_part} ({len(turns)} 轮历史)")
+        self.last_prompts = []
+        if print_history and turns:
+            for item in turns[-3:]:
+                if item.get("user_text"):
+                    u_snip = str(item["user_text"]).replace("\n", " ")[:120]
+                    print(f"  {pal.accent('❯')} {u_snip}")
+                d_txt = str(item.get("display_text") or "").strip()
+                if d_txt:
+                    a_snip = d_txt.replace("\n", " ")[:180]
+                    print(f"  {pal.meta('✦ ' + a_snip)}")
+            last_t = turns[-1]
+            if last_t.get("display_text"):
+                self.last_answer_text = str(last_t["display_text"])
+            self.last_prompts = list(last_t.get("interactive_prompts") or [])
+            if self.last_prompts:
+                print("")
+                _isup.render_interactive_prompts_cli(self.last_prompts, pal)
+        print("")
+        return True
+
+    def current_model_display(self) -> str:
+        """解析当前会话生效的真实模型名（如 4 Carbon (ultra)）。"""
+        try:
+            cat_enum, _, mid = resolve_model_spec(self.model, self.mode_id, self.state)
+            return format_model_display(cat_enum, mid, self.state)
+        except ValueError:
+            return self.model
+
+    def cycle_effort(self) -> str:
+        """按预设档位循环切换思考强度 (effort)。"""
+        alias_norm = {"standard": "low", "extended": "high", "xhigh": "max", "deep": "max", "deep-think": "max", "unspecified": "auto"}
+        cur = alias_norm.get(self.effort.strip().lower(), self.effort.strip().lower())
+        idx = REPL_EFFORT_CYCLE.index(cur) if cur in REPL_EFFORT_CYCLE else -1
+        self.effort = REPL_EFFORT_CYCLE[(idx + 1) % len(REPL_EFFORT_CYCLE)]
+        return self.effort
+
+    def cycle_thinking(self) -> str:
+        """在 expanded -> compact -> off 之间循环切换思考显示模式。"""
+        idx = REPL_THINK_CYCLE.index(self.thinking_mode) if self.thinking_mode in REPL_THINK_CYCLE else -1
+        self.thinking_mode = REPL_THINK_CYCLE[(idx + 1) % len(REPL_THINK_CYCLE)]
+        return self.thinking_mode
+
+    def render_toolbar_text(self) -> str:
+        """生成底部状态栏纯字符串（带 ANSI 颜色，供 prompt_toolkit 与校验复用）。"""
+        sess_tag = f"续聊:{self.conv_id[:12]}" if self.conv_id else "新会话"
+        bar = (
+            f" {self.current_model_display()} | effort:{self.effort} | "
+            f"think:{self.thinking_mode} | {self.mode} | {sess_tag}   "
+            "[Shift+Tab 换effort · Ctrl+O 切换思考 · / 命令]"
+        )
+        return self.pal.meta(bar)
+
+    def send_prompt(self, prompt_text: str) -> int:
+        """发送一轮交互对话并在结束后更新续聊上下文与本地历史记录。"""
+        try:
+            import interactive_support as _isup
+
+            prompt_text, attached_files = _isup.expand_at_file_references(prompt_text)
+            if attached_files:
+                names = ", ".join(f"{x['ref']} ({x['bytes']}B)" for x in attached_files)
+                print(self.pal.meta(f"已内联本地文件: {names}"), flush=True)
+        except Exception as exc:  # noqa: BLE001
+            print(self.pal.error(f"读取 @file 附件失败: {exc}\n"))
+            return 1
+
+        turn_args = argparse.Namespace(
+            model=self.model,
+            mode_id=self.mode_id if self.mode_id else None,
+            effort=self.effort,
+            mode=self.mode,
+            feature_mode=self.feature_mode,
+            routing_variant_id=self.routing_variant_id,
+            dm=False,
+            cont=False,
+            conversation_id=self.conv_id or None,
+            parent_request_id=self.parent_req_id or None,
+            parent_response_id=self.parent_resp_id or None,
+            timeout=self.timeout,
+            print_curl=False,
+            raw=False,
+            no_stream=self.no_stream,
+            show_thoughts=(self.thinking_mode == "expanded"),
+            markdown=self.markdown_mode,
+            color=self.color_mode,
+            allow_unauth=self.allow_unauth,
+        )
+        result_out: dict[str, Any] = {}
+        try:
+            if self.mode == "http":
+                rc = chat_http_mode(
+                    prompt_text,
+                    turn_args,
+                    self.state,
+                    self.cookie_str,
+                    interactive=True,
+                    thinking_mode=self.thinking_mode,
+                    result_out=result_out,
+                )
+            else:
+                rc = chat_webchannel_mode(
+                    prompt_text,
+                    turn_args,
+                    self.state,
+                    self.cookie_str,
+                    interactive=True,
+                    thinking_mode=self.thinking_mode,
+                    result_out=result_out,
+                )
+        except KeyboardInterrupt:
+            print(f"\n{self.pal.warn('⊘ 已中断当前生成（会话上下文保留，可继续提问）')}\n", flush=True)
+            result_out["interrupted"] = True
+            rc = 130
+
+        summary = result_out.get("summary")
+        if isinstance(summary, dict):
+            if summary.get("display_text") or summary.get("text"):
+                self.last_answer_text = str(summary.get("display_text") or summary.get("text"))
+            self.last_prompts = list(summary.get("interactive_prompts") or [])
+        if not result_out.get("interrupted") and isinstance(summary, dict) and summary.get("conversationId"):
+            self.conv_id = str(summary["conversationId"])
+            if summary.get("requestId"):
+                self.parent_req_id = str(summary["requestId"])
+            if summary.get("responseId"):
+                self.parent_resp_id = str(summary["responseId"])
+
+        status_flag = "interrupted" if result_out.get("interrupted") else ("ok" if rc == 0 else "error")
+        self.turns.append({
+            "index": len(self.turns) + 1,
+            "prompt": prompt_text,
+            "model": self.current_model_display(),
+            "effort": self.effort,
+            "elapsed": float(result_out.get("elapsed") or 0.0),
+            "status": status_flag,
+        })
+
+        # 若本轮弹出阻塞式选择卡片（151 选择问卷或 154 操作确认卡）且为交互 TTY，自动进入终端选择
+        if rc == 0 and not result_out.get("interrupted") and self.last_prompts and sys.stdin.isatty():
+            try:
+                import interactive_support as _isup
+
+                if _isup.has_blocking_prompt(self.last_prompts):
+                    chosen = _isup.run_interactive_picker_cli(self.last_prompts, self.pal, only_blocking=True)
+                    if chosen:
+                        print(self.pal.accent("\n❯ 已提交选择，正在继续对话…\n"), flush=True)
+                        return self.send_prompt(chosen)
+            except Exception:  # noqa: BLE001
+                pass
+        return rc
+
+    def _print_help(self) -> None:
+        pal = self.pal
+        print(pal.header("交互命令与快捷键"))
+        print(f"  {pal.accent('/m, /model [代号]')}      查看或热切模型（如 /m carbon、/m neon、/m hydrogen）")
+        print(f"  {pal.accent('/e, /effort [档位]')}     切换思考强度（auto / low / medium / high / max）")
+        print(f"  {pal.accent('/think [模式]')}          切换思考过程显示（expanded / compact / off）")
+        print(f"  {pal.accent('/md, /markdown [模式]')}  切换去 Markdown 策略（auto / plain / raw）")
+        print(f"  {pal.accent('/mode [通道]')}           切换通道（http / webchannel）")
+        print(f"  {pal.accent('/feature [子模式]')}      切换 Agent 子模式（auto / remy / janus / vesper / chat）")
+        print(f"  {pal.accent('/gw, /key [子命令]')}     查看/生成 Vertex AI 网关配置、API Key 与调用代码")
+        print(f"  {pal.accent('/copy')}                  复制最近一次助手回复到系统剪贴板")
+        print(f"  {pal.accent('/new')}                   开启全新会话（保留当前模型与参数）")
+        print(f"  {pal.accent('/continue [ID/URL]')}     恢复最近会话，或接续指定 ID / 网页URL / 分享链接")
+        print(f"  {pal.accent('/pick [编号]')}           交互选择最近一轮的选择题、确认卡或推荐追问")
+        print(f"  {pal.accent('/save')}                  将当前模型/effort/通道保存为全局默认")
+        print(f"  {pal.accent('/models /status /list')}  查看可用模型 / 当前状态 / 远端会话列表")
+        print(f"  {pal.accent('/history /sync /clear')}  查看本轮历史 / 刷新登录同步 / 清屏")
+        print(f"  {pal.accent('/exit, /quit, /q')}       退出交互模式（以 // 开头可发送字面 / 文本）")
+        print(pal.meta('  快捷键: Shift+Tab 换 effort · Ctrl+O 切换 thinking · """ 多行块 · Ctrl+C 中断流式'))
+        print("")
+
+    def handle_slash_command(self, raw_line: str) -> bool:
+        """处理单个斜杠命令，返回 False 表示退出 REPL。"""
+        pal = self.pal
+        cmd, _, arg = raw_line.strip().partition(" ")
+        cmd_l = cmd.lower()
+        arg = arg.strip()
+
+        if cmd_l in ("/exit", "/quit", "/q"):
+            print(pal.meta("已退出 agx 交互模式。"))
+            return False
+
+        if cmd_l in ("/help", "/", "/?"):
+            self._print_help()
+            return True
+
+        if cmd_l in ("/m", "/model"):
+            if not arg:
+                print(f"当前模型: {pal.model(self.current_model_display())}")
+                models = self.state.get("available_models", [])
+                if isinstance(models, list) and models:
+                    for item in models:
+                        disp = model_display_name_from_record(item)
+                        aliases = model_short_aliases(item)
+                        alias_s = " / ".join(aliases)
+                        mark = pal.accent("✦ ") if disp in self.current_model_display() else "  "
+                        print(f"{mark}{pal.model(f'{disp:14s}')} {pal.meta(f'(/m {alias_s})')} {pal.meta(str(item.get('id', '')))}")
+                print(pal.meta(f"类别别名: {', '.join(MODE_CATEGORY_SPECS.keys())}\n"))
+                return True
+            try:
+                cat_enum, _, mid = resolve_model_spec(arg, "", self.state)
+                self.model = arg
+                self.mode_id = ""
+                disp = format_model_display(cat_enum, mid, self.state)
+                print(f"{pal.ok('✓')} 已切换模型为 {pal.model(disp)} {pal.meta(f'(effort={self.effort})')}\n")
+            except ValueError as exc:
+                print(pal.error(f"{exc}\n"))
+            return True
+
+        if cmd_l in ("/e", "/effort"):
+            if not arg:
+                print(f"当前 effort: {pal.model(self.effort)}  {pal.meta('(可选: auto / low / medium / high / max)')}\n")
+                return True
+            try:
+                enum_name, _ = resolve_effort_spec(arg)
+                self.effort = arg
+                short_e = enum_name.removeprefix("THINKING_LEVEL_")
+                print(f"{pal.ok('✓')} 已切换 effort 为 {pal.model(arg)} {pal.meta(f'({short_e})')}\n")
+            except ValueError as exc:
+                print(pal.error(f"{exc}\n"))
+            return True
+
+        if cmd_l in ("/think", "/thinking"):
+            if not arg:
+                self.cycle_thinking()
+            else:
+                norm = "expanded" if arg.lower() == "on" else arg.lower()
+                if norm not in REPL_THINK_CYCLE:
+                    print(pal.warn("无效思考模式，可选: expanded / compact / off / on\n"))
+                    return True
+                self.thinking_mode = norm
+            desc = {"expanded": "实时展开竖线思考块", "compact": "折叠为单行摘要", "off": "隐藏思考内容"}[self.thinking_mode]
+            print(f"{pal.ok('✓')} thinking 模式: {pal.model(self.thinking_mode)} {pal.meta(f'({desc})')}\n")
+            return True
+
+        if cmd_l in ("/md", "/markdown"):
+            if not arg:
+                idx = REPL_MARKDOWN_CYCLE.index(self.markdown_mode) if self.markdown_mode in REPL_MARKDOWN_CYCLE else -1
+                self.markdown_mode = REPL_MARKDOWN_CYCLE[(idx + 1) % len(REPL_MARKDOWN_CYCLE)]
+            elif arg.lower() in REPL_MARKDOWN_CYCLE:
+                self.markdown_mode = arg.lower()
+            else:
+                print(pal.warn("无效参数，可选: auto / plain / raw\n"))
+                return True
+            print(f"{pal.ok('✓')} Markdown 排版模式: {pal.model(self.markdown_mode)}\n")
+            return True
+
+        if cmd_l == "/mode":
+            if not arg:
+                self.mode = "webchannel" if self.mode == "http" else "http"
+            elif arg.lower() in ("http", "webchannel"):
+                self.mode = arg.lower()
+            else:
+                print(pal.warn("无效通道，可选: http / webchannel\n"))
+                return True
+            print(f"{pal.ok('✓')} 传输通道切换为: {pal.model(self.mode)}\n")
+            return True
+
+        if cmd_l == "/feature":
+            if not arg:
+                print(f"当前 Agent 子模式: {pal.model(self.feature_mode)} {pal.meta('(可选: auto / remy / janus / vesper / chat)')}\n")
+                return True
+            low_f = arg.lower()
+            if low_f == "auto":
+                low_f = _normalize_feature_mode_key("auto", self.state)
+            if low_f not in FEATURE_MODE_MAP:
+                print(pal.warn("无效子模式，可选: auto / remy / janus / vesper / chat\n"))
+                return True
+            self.feature_mode = low_f
+            print(f"{pal.ok('✓')} Agent 子模式切换为: {pal.model(self.feature_mode)}\n")
+            return True
+
+        if cmd_l == "/new":
+            self.conv_id = ""
+            self.parent_req_id = ""
+            self.parent_resp_id = ""
+            print(pal.ok("✦ 已开启全新会话（保留当前模型、effort 与 thinking 设置）\n"))
+            return True
+
+        if cmd_l in ("/continue", "/resume"):
+            try:
+                import interactive_support as _isup
+            except Exception:  # noqa: BLE001
+                _isup = None
+            target_cid = ""
+            if arg and _isup is not None and _isup.is_direct_conversation_ref(arg):
+                target_cid = arg
+            elif _isup is not None and sys.stdin.isatty():
+                picked = _isup.run_conversation_picker_cli(self.state, self.cookie_str, pal, query=arg)
+                if not picked:
+                    print("")
+                    return True
+                target_cid = picked
+            elif arg:
+                target_cid = arg
+
+            if target_cid:
+                ok_load = self._attach_conversation_target(target_cid, print_history=True)
+                if ok_load and self.last_prompts and sys.stdin.isatty() and _isup is not None:
+                    try:
+                        if _isup.has_blocking_prompt(self.last_prompts):
+                            chosen = _isup.run_interactive_picker_cli(self.last_prompts, pal, only_blocking=True)
+                            if chosen:
+                                self.send_prompt(chosen)
+                    except Exception:  # noqa: BLE001
+                        pass
+                return True
+            latest = load_state()
+            last = latest.get("last_conversation", {})
+            if isinstance(last, dict) and last.get("conversationId"):
+                self.conv_id = str(last["conversationId"])
+                self.parent_req_id = str(last.get("parentRequestId") or "")
+                self.parent_resp_id = str(last.get("parentResponseId") or "")
+                print(f"{pal.ok('✓')} 已接续最近会话: {pal.model(self.conv_id)}\n")
+            else:
+                print(pal.warn("本地尚无保存的历史会话坐标。\n"))
+            return True
+
+        if cmd_l == "/pick":
+            if not self.last_prompts:
+                print(pal.warn("当前轮次没有可选择的交互卡片或推荐追问。\n"))
+                return True
+            try:
+                import interactive_support as _isup
+
+                direct_idx = int(arg) if arg.isdigit() else None
+                chosen = _isup.run_interactive_picker_cli(self.last_prompts, pal, direct_index=direct_idx)
+                if chosen:
+                    self.send_prompt(chosen)
+            except Exception as exc:  # noqa: BLE001
+                print(pal.error(f"交互选择失败: {exc}\n"))
+            return True
+
+        if cmd_l == "/save":
+            new_defaults = {
+                "model": self.model,
+                "mode_id": self.mode_id,
+                "effort": self.effort,
+                "mode": self.mode,
+                "feature_mode": self.feature_mode,
+                "routing_variant_id": self.routing_variant_id,
+            }
+            with _state_flock():
+                disk_st = load_state()
+                base_st = disk_st if disk_st else self.state
+                base_st["defaults"] = new_defaults
+                self.state["defaults"] = new_defaults
+                save_state(base_st)
+                save_env_file(base_st)
+            try:
+                import user_config as _uc
+
+                _uc.clear_disk_defaults_keys(tuple(new_defaults.keys()))
+            except Exception:  # noqa: BLE001
+                pass
+            print(
+                f"{pal.ok('✓')} 已持久化为全局默认: 模型={pal.model(self.current_model_display())} "
+                f"| effort={self.effort} | mode={self.mode}\n"
+            )
+            return True
+
+        if cmd_l == "/models":
+            cmd_models(argparse.Namespace(refresh=False, allow_unauth=self.allow_unauth, color=self.color_mode))
+            print("")
+            return True
+
+        if cmd_l == "/status":
+            cookies = cookie_to_dict(self.cookie_str)
+            health = check_cookie_health(cookies)
+            sess_desc = self.conv_id if self.conv_id else "新会话"
+            print(pal.header("当前交互会话状态"))
+            print(f"  模型 / 强度: {pal.model(self.current_model_display())} | effort={self.effort} | thinking={self.thinking_mode}")
+            print(f"  通道 / 排版: mode={self.mode} | feature={self.feature_mode} | markdown={self.markdown_mode}")
+            print(f"  会话坐标:    {pal.meta(sess_desc)} | 本次已对话 {len(self.turns)} 轮")
+            print(f"  账号同步:    {self.state.get('synced_at') or '(未同步)'} | Cookie={health['total_keys']} 键")
+            print("")
+            return True
+
+        if cmd_l == "/history":
+            if not self.turns:
+                print(pal.meta("本次交互尚无对话记录。\n"))
+                return True
+            print(pal.header(f"本次交互记录 ({len(self.turns)} 轮)"))
+            for item in self.turns:
+                mark = pal.ok("✓") if item["status"] == "ok" else (pal.warn("⊘") if item["status"] == "interrupted" else pal.error("✗"))
+                snippet = item["prompt"].replace("\n", " ")[:48]
+                print(f"  {mark} #{item['index']} [{item['model']} · {item['effort']} · {item['elapsed']:.1f}s] {snippet}")
+            print("")
+            return True
+
+        if cmd_l == "/list":
+            limit = 10
+            show_all = False
+            for tok in arg.split():
+                if tok.lower() in ("all", "--all", "-a"):
+                    show_all = True
+                elif tok.isdigit():
+                    limit = max(1, int(tok))
+                else:
+                    print(pal.warn("用法: /list [条数] [all]，例如 /list 15 all\n"))
+                    return True
+            try:
+                cmd_list(argparse.Namespace(limit=limit, all=show_all, allow_unauth=self.allow_unauth, color=self.color_mode))
+            except Exception as exc:  # noqa: BLE001
+                print(pal.error(f"拉取会话列表失败: {exc}"))
+            print("")
+            return True
+
+        if cmd_l == "/sync":
+            try:
+                self.state = perform_sync(allow_unauth=self.allow_unauth, palette=pal)
+                self.cookie_str = load_cookie()
+            except Exception as exc:  # noqa: BLE001
+                print(pal.error(f"同步失败: {exc}"))
+            print("")
+            return True
+
+        if cmd_l == "/clear":
+            if sys.stdout.isatty():
+                sys.stdout.write("\033[2J\033[H")
+                sys.stdout.flush()
+            _render_repl_banner(self)
+            return True
+
+        if cmd_l == "/copy":
+            if not self.last_answer_text:
+                print(pal.warn("当前尚无可复制的助手回复。\n"))
+                return True
+            blocks = extract_code_blocks(self.last_answer_text)
+            if arg:
+                low_a = arg.lower()
+                if low_a in ("code", "c", "last"):
+                    if not blocks:
+                        print(pal.warn("最近一条回复中没有代码块。\n"))
+                        return True
+                    blk = blocks[-1]
+                    if write_macos_clipboard(blk["code"]):
+                        print(f"{pal.ok('✓')} 已复制代码块 #{len(blocks)} ({blk['lang'] or 'code'}, {len(blk['code'])} 字符)\n")
+                    else:
+                        print(pal.warn("系统剪贴板不可用（仅 macOS pbcopy 支持）。\n"))
+                    return True
+                if low_a.isdigit():
+                    idx = int(low_a)
+                    if not blocks or not (1 <= idx <= len(blocks)):
+                        print(pal.warn(f"代码块编号无效（当前共有 {len(blocks)} 个代码块）。\n"))
+                        return True
+                    blk = blocks[idx - 1]
+                    if write_macos_clipboard(blk["code"]):
+                        print(f"{pal.ok('✓')} 已复制代码块 #{idx} ({blk['lang'] or 'code'}, {len(blk['code'])} 字符)\n")
+                    else:
+                        print(pal.warn("系统剪贴板不可用（仅 macOS pbcopy 支持）。\n"))
+                    return True
+            if write_macos_clipboard(self.last_answer_text):
+                extra = f"（可用 /copy 1..{len(blocks)} 单独复制代码块）" if blocks else ""
+                print(f"{pal.ok('✓')} 已复制最近一次助手回复到剪贴板 ({len(self.last_answer_text)} 字符){extra}\n")
+            else:
+                print(pal.warn("系统剪贴板不可用（仅 macOS pbcopy 支持）。\n"))
+            return True
+
+        if cmd_l == "/export":
+            try:
+                import interactive_support as _isup
+
+                turns_to_export: list[dict[str, Any]] = []
+                if self.conv_id:
+                    turns_to_export = _isup.fetch_conversation_turns(self.conv_id, self.state, self.cookie_str, limit=30)
+                if not turns_to_export:
+                    print(pal.warn("当前尚无可导出的会话轮次。\n"))
+                    return True
+                saved_p = _isup.export_conversation_markdown(self.conv_id, turns_to_export, out_path=arg or None)
+                print(f"{pal.ok('✓')} 已导出 {len(turns_to_export)} 轮对话到: {pal.model(saved_p)}\n")
+            except Exception as exc:  # noqa: BLE001
+                print(pal.error(f"导出失败: {exc}\n"))
+            return True
+
+        if cmd_l in ("/gw", "/gateway", "/key"):
+            try:
+                import vertex_gateway
+
+                sub_text = f"key {arg}".strip() if cmd_l == "/key" else arg
+                print(vertex_gateway.handle_inline_gateway_command(sub_text, state=self.state, pal=pal))
+            except Exception as exc:  # noqa: BLE001
+                print(pal.error(f"网关命令执行失败: {exc}"))
+            print("")
+            return True
+
+        print(pal.warn(f"未知斜杠命令 '{cmd}'，输入 /help 查看全部命令；如需按普通文本发送请用 //{cmd[1:]}\n"))
+        return True
+
+
+def _render_repl_banner(session: ReplSession) -> None:
+    """绘制与 Claude Code 一致的圆角边框欢迎卡片（按终端可见宽度精确右对齐）。"""
+    pal = session.pal
+    sess_desc = f"续聊 {session.conv_id}" if session.conv_id else "新会话"
+    model_disp = session.current_model_display()
+
+    raw_rows = [
+        f"  ✦ 当前模型: {model_disp}   effort: {session.effort}   thinking: {session.thinking_mode}",
+        f"  ◎ 会话状态: {sess_desc}   通道: {session.mode}   排版: {session.markdown_mode}",
+        "  /help 命令  /m 换模型  /e 强度  /think 思考  /new 新会话  /exit 退出",
+        '  快捷键: Shift+Tab 换 effort · Ctrl+O 切换 thinking · """ 多行 · Ctrl+C 中断',
+    ]
+    styled_rows = [
+        f"  {pal.accent('✦')} 当前模型: {pal.model(model_disp)}   effort: {pal.model(session.effort)}   thinking: {pal.model(session.thinking_mode)}",
+        f"  {pal.meta('◎')} 会话状态: {pal.meta(sess_desc)}   通道: {pal.meta(session.mode)}   排版: {pal.meta(session.markdown_mode)}",
+        pal.meta("  /help 命令  /m 换模型  /e 强度  /think 思考  /new 新会话  /exit 退出"),
+        pal.meta('  快捷键: Shift+Tab 换 effort · Ctrl+O 切换 thinking · """ 多行 · Ctrl+C 中断'),
+    ]
+
+    term_w = shutil.get_terminal_size((80, 24)).columns
+    content_max = max(_display_width(r) for r in raw_rows)
+    inner_w = max(min(max(term_w - 2, 58), 78) - 2, content_max + 2)
+
+    title_tag = " ✦ agx "
+    right_dashes = max(2, inner_w - 2 - _display_width(title_tag))
+    top_border = f"{pal.rule('╭──')}{pal.accent(title_tag)}{pal.rule('─' * right_dashes + '╮')}"
+    bottom_border = pal.rule(f"╰{'─' * inner_w}╯")
+
+    print(top_border)
+    for raw_r, sty_r in zip(raw_rows, styled_rows):
+        pad = max(0, inner_w - _display_width(raw_r))
+        print(f"{pal.rule('│')}{sty_r}{' ' * pad}{pal.rule('│')}")
+    print(bottom_border)
+    print("")
+
+
+def _build_prompt_toolkit_components(
+    session: ReplSession,
+    pt_input: Any = None,
+    pt_output: Any = None,
+) -> tuple[Any, Any, Any, Any]:
+    """懒加载并构建 Claude Code 风格 prompt_toolkit 会话、斜杠补全、快捷键与底部工具栏。"""
+    from prompt_toolkit import PromptSession
+    from prompt_toolkit.completion import Completer, Completion
+    from prompt_toolkit.formatted_text import ANSI
+    from prompt_toolkit.history import FileHistory
+    from prompt_toolkit.key_binding import KeyBindings
+
+    class SlashCompleter(Completer):
+        def get_completions(self, document: Any, complete_event: Any) -> Any:
+            text = document.text_before_cursor
+            stripped = text.lstrip()
+            if not stripped.startswith("/") or stripped.startswith("//"):
+                return
+            if " " not in stripped:
+                low = stripped.lower()
+                for cmd_name, desc in REPL_SLASH_COMMANDS:
+                    if cmd_name.startswith(low):
+                        yield Completion(cmd_name, start_position=-len(stripped), display_meta=desc)
+                return
+
+            cmd_part, _, rest = stripped.partition(" ")
+            cmd_l = cmd_part.lower()
+            rest_l = rest.lstrip()
+            if " " in rest_l:
+                return
+            sub_low = rest_l.lower()
+            candidates: list[tuple[str, str]] = []
+            if cmd_l in ("/m", "/model"):
+                seen_keys: set[str] = set()
+                for rec in session.state.get("available_models", []):
+                    if not isinstance(rec, dict):
+                        continue
+                    disp = model_display_name_from_record(rec)
+                    for alias in model_short_aliases(rec):
+                        if alias not in seen_keys:
+                            seen_keys.add(alias)
+                            candidates.append((alias, f"当前账号模型: {disp}"))
+                for cat_alias, (cat_enum, _) in MODE_CATEGORY_SPECS.items():
+                    if cat_alias not in seen_keys:
+                        seen_keys.add(cat_alias)
+                        candidates.append((cat_alias, cat_enum))
+            elif cmd_l in ("/e", "/effort"):
+                candidates = [
+                    ("auto", "模型默认"),
+                    ("low", "STANDARD"),
+                    ("medium", "MEDIUM"),
+                    ("high", "EXTENDED"),
+                    ("max", "DEEP_THINK"),
+                ]
+            elif cmd_l in ("/think", "/thinking"):
+                candidates = [
+                    ("expanded", "默认：展开思考树"),
+                    ("compact", "仅单行摘要"),
+                    ("off", "隐藏思考内容"),
+                ]
+            elif cmd_l in ("/md", "/markdown"):
+                candidates = [
+                    ("auto", "普通清洗，文档表格原样保留"),
+                    ("plain", "强制去 Markdown 符号"),
+                    ("raw", "始终保留原始 Markdown"),
+                ]
+            elif cmd_l == "/mode":
+                candidates = [("http", "BG3 HTTP executeSubscription"), ("webchannel", "BG3 WebChannel v8")]
+            elif cmd_l == "/feature":
+                candidates = [(k, v) for k, v in FEATURE_MODE_MAP.items()]
+            elif cmd_l in ("/gw", "/gateway"):
+                candidates = [
+                    ("status", "查看 Vertex 网关状态与 Base URL"),
+                    ("init", "初始化网关配置并生成 API Key"),
+                    ("key", "查看、生成或轮换 Vertex API Key"),
+                    ("snippet", "打印 Vertex curl / Python / Node / env 示例"),
+                ]
+            elif cmd_l == "/key":
+                candidates = [
+                    ("show", "显示当前 Vertex API Key"),
+                    ("new", "创建新 Vertex API Key"),
+                    ("rotate", "轮换主 API Key"),
+                ]
+
+            for cand, meta_desc in candidates:
+                if cand.startswith(sub_low):
+                    yield Completion(cand, start_position=-len(rest_l), display_meta=meta_desc)
+
+    kb = KeyBindings()
+
+    @kb.add("s-tab")
+    def _on_shift_tab(event: Any) -> None:
+        session.cycle_effort()
+        event.app.invalidate()
+
+    @kb.add("c-o")
+    def _on_ctrl_o(event: Any) -> None:
+        session.cycle_thinking()
+        event.app.invalidate()
+
+    @kb.add("c-j")
+    @kb.add("escape", "enter")
+    def _on_newline(event: Any) -> None:
+        event.current_buffer.insert_text("\n")
+
+    @kb.add("enter")
+    def _on_enter(event: Any) -> None:
+        buf = event.current_buffer
+        if buf.complete_state and buf.complete_state.current_completion:
+            buf.apply_completion(buf.complete_state.current_completion)
+            return
+        txt = buf.text
+        before = buf.document.text_before_cursor
+        if before.endswith("\\"):
+            buf.delete_before_cursor(1)
+            buf.insert_text("\n")
+            return
+        if txt.count('"""') % 2 == 1:
+            buf.insert_text("\n")
+            return
+        buf.validate_and_handle()
+
+    def toolbar_fn() -> Any:
+        return ANSI(session.render_toolbar_text())
+
+    _ensure_history_file()
+    completer = SlashCompleter()
+    pt_kwargs: dict[str, Any] = {
+        "history": FileHistory(str(REPL_HISTORY_FILE)),
+        "completer": completer,
+        "complete_while_typing": True,
+        "key_bindings": kb,
+        "bottom_toolbar": toolbar_fn,
+    }
+    if pt_input is not None:
+        pt_kwargs["input"] = pt_input
+    if pt_output is not None:
+        pt_kwargs["output"] = pt_output
+    pt_session = PromptSession(**pt_kwargs)
+    return pt_session, completer, kb, toolbar_fn
+
+
+def _read_fallback_turn(session: ReplSession) -> str | None:
+    """无 prompt_toolkit 或管道输入时的多行/历史回退读取器（返回 None 表示 EOF 退出）。"""
+    prompt_tag = session.pal.accent("❯ ") if session.pal.enabled else "❯ "
+    cont_tag = session.pal.meta(".. ") if session.pal.enabled else ".. "
+    first = input(prompt_tag)
+    if first.count('"""') % 2 == 1:
+        lines = [first]
+        while True:
+            try:
+                nxt = input(cont_tag)
+            except EOFError:
+                break
+            lines.append(nxt)
+            if "\n".join(lines).count('"""') % 2 == 0:
+                break
+        return "\n".join(lines)
+
+    if first.rstrip().endswith("\\"):
+        lines = [first.rstrip()[:-1]]
+        while True:
+            try:
+                nxt = input(cont_tag)
+            except EOFError:
+                break
+            if nxt.rstrip().endswith("\\"):
+                lines.append(nxt.rstrip()[:-1])
+            else:
+                lines.append(nxt)
+                break
+        return "\n".join(lines)
+    return first
+
+
+def cmd_tui(args: argparse.Namespace) -> int:
+    """启动全屏交互 TUI（内置实时 Thinking 流、模型/effort 热切与 Vertex AI 网关控制面板）。"""
+    if getattr(args, "classic", False):
+        return _cmd_classic_repl(args)
+    if sys.stdin.isatty() and sys.stdout.isatty():
+        try:
+            import tui_app
+
+            return tui_app.run_tui(args)
+        except ImportError as exc:
+            print(f"[提示] 未能加载全屏 TUI ({exc})，自动回退经典交互模式。", file=sys.stderr)
+    return _cmd_classic_repl(args)
+
+
+def cmd_repl(args: argparse.Namespace) -> int:
+    """进入交互模式：在交互终端默认启动全屏 TUI，传 --classic 或非 TTY 时使用经典行式 REPL。"""
+    if not getattr(args, "classic", False) and sys.stdin.isatty() and sys.stdout.isatty():
+        try:
+            import tui_app
+
+            return tui_app.run_tui(args)
+        except ImportError:
+            pass
+    return _cmd_classic_repl(args)
+
+
+def _cmd_classic_repl(args: argparse.Namespace) -> int:
+    """经典行式滚动连续交互终端（用于 --classic 或非 TTY 管道场景）。"""
+    pal = get_palette(args)
+    cookie_str = load_cookie()
+    state = load_state()
+    if (not cookie_str or not state.get("logged_in")) and not getattr(args, "allow_unauth", False) and sys.stdin.isatty():
+        try:
+            import chrome_cookie as _cc
+
+            ok_b, boot_ck, boot_st = _cc.bootstrap_chrome_login(palette=pal, quiet=False)
+            if ok_b:
+                cookie_str, state = boot_ck, boot_st
+                print("")
+        except Exception:  # noqa: BLE001
+            pass
+
+    if getattr(args, "auto_sync", False) or not state.get("synced_at"):
+        if cookie_str or getattr(args, "allow_unauth", False):
+            state = perform_sync(allow_unauth=bool(getattr(args, "allow_unauth", False)), palette=pal)
+            print("")
+
+    if not state.get("logged_in") and not getattr(args, "allow_unauth", False):
+        print(
+            "当前状态为未登录。请运行 `agx login` 自动扫描本机 Chrome 登录态（或复制浏览器 cURL 导入），"
+            "或传入 --allow-unauth 仅做协议层探活。",
+            file=sys.stderr,
+        )
+        return 1
+
+    session = ReplSession(args, state, cookie_str, pal)
+    resolve_model_spec(session.model, session.mode_id, session.state)
+    resolve_effort_spec(session.effort)
+
+    _render_repl_banner(session)
+
+    initial_prompt = getattr(args, "prompt", None)
+    if isinstance(initial_prompt, str) and initial_prompt.strip() and initial_prompt.strip() != "-":
+        session.send_prompt(initial_prompt.strip())
+
+    use_pt = sys.stdin.isatty() and sys.stdout.isatty()
+    pt_session: Any = None
+    pt_ansi: Any = None
+    if use_pt:
+        try:
+            from prompt_toolkit.formatted_text import ANSI as _PT_ANSI
+
+            pt_session, _, _, _ = _build_prompt_toolkit_components(session)
+            pt_ansi = _PT_ANSI
+        except Exception:  # noqa: BLE001
+            pt_session = None
+
+    use_readline = False
+    readline_mod: Any = None
+    if pt_session is None and sys.stdin.isatty():
+        try:
+            import readline as _rl
+
+            _ensure_history_file()
+            _rl.read_history_file(str(REPL_HISTORY_FILE))
+            use_readline = True
+            readline_mod = _rl
+        except Exception:  # noqa: BLE001
+            readline_mod = None
+
+    consecutive_interrupts = 0
+    try:
+        while True:
+            try:
+                term_w = shutil.get_terminal_size((80, 24)).columns
+                print(pal.rule("─" * min(max(term_w - 2, 48), 78)))
+                if pt_session is not None and pt_ansi is not None:
+                    prompt_msg = pt_ansi(pal.accent("❯ ") if pal.enabled else "❯ ")
+                    raw_input = pt_session.prompt(prompt_msg)
+                else:
+                    raw_input = _read_fallback_turn(session)
+                    if raw_input is None:
+                        break
+                consecutive_interrupts = 0
+            except EOFError:
+                print("")
+                break
+            except KeyboardInterrupt:
+                consecutive_interrupts += 1
+                print("")
+                if consecutive_interrupts >= 2:
+                    print(pal.meta("连续两次 Ctrl+C，已退出交互模式。"))
+                    break
+                print(pal.meta("已清空输入（再次按 Ctrl+C 或输入 /exit 退出）"))
+                continue
+
+            cleaned = _unwrap_multiline_input(raw_input).strip()
+            if not cleaned:
+                continue
+            if cleaned.startswith("//"):
+                session.send_prompt(cleaned[1:])
+                continue
+            if cleaned.startswith("/"):
+                if not session.handle_slash_command(cleaned):
+                    break
+                continue
+            session.send_prompt(cleaned)
+    finally:
+        if REPL_HISTORY_FILE.exists():
+            os.chmod(REPL_HISTORY_FILE, 0o600)
+        if use_readline and readline_mod is not None:
+            try:
+                _ensure_history_file()
+                readline_mod.write_history_file(str(REPL_HISTORY_FILE))
+                os.chmod(REPL_HISTORY_FILE, 0o600)
+            except Exception:  # noqa: BLE001
+                pass
+    return 0
+
+
+def _add_color_option(subparser: argparse.ArgumentParser) -> None:
+    subparser.add_argument(
+        "--color",
+        choices=("auto", "always", "never"),
+        default=argparse.SUPPRESS,
+        help="终端颜色模式: auto(TTY 自动开启) / always / never",
+    )
+
+
+def _add_chat_runtime_options(subparser: argparse.ArgumentParser) -> None:
+    """为 chat 与 repl 共享注册模型、effort、通道、续聊与排版参数。"""
+    subparser.add_argument(
+        "--mode",
+        choices=("http", "webchannel"),
+        default=None,
+        help="传输通道：http=BG3 executeSubscription，webchannel=BG3 /v1/executeGraphqlStream",
+    )
+    subparser.add_argument(
+        "--feature-mode",
+        choices=("auto", "remy", "janus", "vesper", "chat"),
+        default=None,
+        help="Agent 子模式 (auto 自动检测 / remy 标准沙盒 / janus / vesper / chat 普通网页对话)",
+    )
+    subparser.add_argument(
+        "-m",
+        "--model",
+        "--mode-category",
+        dest="model",
+        default=None,
+        help="模型代号(如 carbon/neon/hydrogen)、类别(auto/fast/thinking/pro/ultra)或 16 位 modeId",
+    )
+    subparser.add_argument("--mode-id", default=None, help="显式指定 16 位十六进制 requestedModeId")
+    subparser.add_argument(
+        "-e",
+        "--effort",
+        "--thinking-level",
+        dest="effort",
+        default=None,
+        help="思考强度: auto / low(standard) / medium / high(extended) / max(xhigh/deep-think)",
+    )
+    subparser.add_argument("--routing-variant-id", default=None, help="指定 routingVariantId")
+    subparser.add_argument(
+        "-r",
+        "--resume",
+        "--conversation-id",
+        dest="conversation_id",
+        nargs="?",
+        const="__PICK__",
+        default=None,
+        help="不传值时弹出网页历史会话选择器；也可直接传 c_xxx、网页 URL 或 share.gemini.google 分享链接",
+    )
+    subparser.add_argument("--parent-request-id", help="指定父请求 ID")
+    subparser.add_argument("--parent-response-id", help="指定父响应 ID")
+    subparser.add_argument(
+        "--timeout",
+        type=int,
+        default=None,
+        help=f"流式无响应空闲超时秒数（默认读取 network.stream_timeout 或 {DEFAULT_STREAM_TIMEOUT}；持续收到思考或正文期间自动续期）",
+    )
+    subparser.add_argument("--no-stream", action="store_true", help="关闭增量流式输出，等待完整响应后汇总打印")
+    subparser.add_argument(
+        "--markdown",
+        choices=("auto", "plain", "raw"),
+        default="auto",
+        help="输出排版模式: auto(默认普通回复清洗符号, 真 Markdown 文档原样保留) / plain / raw",
+    )
+    _add_color_option(subparser)
+    subparser.add_argument("--allow-unauth", action="store_true", help="允许无登录态时发包探活")
+    subparser.add_argument("--auto-sync", action="store_true", help="发包前先重新同步页面参数")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """构建 CLI 参数解析器。"""
+    parser = argparse.ArgumentParser(
+        prog="agx",
+        allow_abbrev=False,
+        description="agx 终端客户端（支持 Claude Code 风格连续交互、Thinking 流式、彩色排版与模型切换）",
+    )
+    parser.add_argument(
+        "--color",
+        choices=("auto", "always", "never"),
+        default="auto",
+        help="终端颜色模式: auto(TTY 自动开启) / always / never",
+    )
+    sub = parser.add_subparsers(dest="command", required=False)
+
+    p_login = sub.add_parser("login", help="自动扫描本机 Chrome 登录态直连（含过期自动续期），或从剪贴板/文件导入 Cookie")
+    p_login.add_argument("cookie_text", nargs="?", help="可选：直接粘贴的 Cookie 或 cURL 文本")
+    p_login.add_argument("--chrome", action="store_true", help="强制从本机 Chrome/Chromium 浏览器自动提取登录态（macOS/Linux 默认优先）")
+    p_login.add_argument("--browser", choices=("auto", "chrome", "canary", "chromium", "brave", "edge", "arc"), default=None, help="指定要扫描的 Chromium 内核浏览器（默认 auto 自动跨浏览器探测，可通过 `agx config set auth.browser` 固定）")
+    p_login.add_argument("--profile", default=None, help="指定浏览器 Profile 名称或邮箱（如 'Default' 或 'Profile 1'，默认自动优选已登录 Profile）")
+    p_login.add_argument("--list-profiles", action="store_true", help="只读列出本机检测到的浏览器 Profile 列表")
+    p_login.add_argument("--no-auto-refresh", action="store_true", help="禁用后续遇到 1061 过期时从本地 Chrome 后台自动续期")
+    p_login.add_argument("--clipboard", action="store_true", help="跳过浏览器数据库扫描，改用剪贴板 Copy as cURL 导入")
+    p_login.add_argument("--file", help="从指定文件读取 Cookie / Copy as cURL / cookies.txt")
+    p_login.add_argument("--from-stdin", action="store_true", help="从标准输入读取多行内容")
+    p_login.add_argument("--wait", action="store_true", help="监听剪贴板直到捕获有效 Google Cookie/cURL")
+    p_login.add_argument("--wait-new", action="store_true", help="忽略当前剪贴板旧内容，强制等待下一次新复制")
+    p_login.add_argument("--no-wait", action="store_true", help="非监听模式：仅检查当前剪贴板，未命中直接退出")
+    p_login.add_argument("--wait-seconds", type=int, default=180, help="剪贴板监听最大等待秒数（默认 180）")
+    p_login.add_argument("--authuser", default=None, help="显式指定多账号槽位编号（默认自动从 cURL 识别或 0）")
+    p_login.add_argument("--allow-unauth", action="store_true", help="允许无登录态探活")
+    p_login.add_argument("--show-secrets", action="store_true", help="同步报告中显示明文令牌")
+    _add_color_option(p_login)
+    p_login.set_defaults(func=cmd_login)
+
+    p_set = sub.add_parser("set-cookie", help="导入并清洗 Cookie 到本地 cookie.txt (0600)")
+    p_set.add_argument("cookie_text", nargs="?", help="直接粘贴的 Cookie、cURL 或 Netscape 文本")
+    p_set.add_argument("--file", help="从指定文件读取 Cookie / Copy as cURL / cookies.txt")
+    p_set.add_argument("--from-stdin", action="store_true", help="从标准输入读取多行内容")
+    p_set.add_argument("--sync", action="store_true", help="保存后立即同步页面动态配置")
+    p_set.add_argument("--allow-unauth", action="store_true", help="配合 --sync 允许无登录态探活")
+    p_set.add_argument("--show-secrets", action="store_true", help="同步报告中显示明文令牌")
+    _add_color_option(p_set)
+    p_set.set_defaults(func=cmd_set_cookie)
+
+    p_sync = sub.add_parser("sync", help="自动抓取登录态页面参数、XSRF、灰度开关与可用模型")
+    p_sync.add_argument("--cookie-file", help="临时指定其他 Cookie 文件")
+    p_sync.add_argument("--authuser", default=None, help="指定 Google 多账号编号（如 0 / 1）")
+    p_sync.add_argument("--allow-unauth", action="store_true", help="允许无登录态时执行协议探活")
+    p_sync.add_argument("--show-secrets", action="store_true", help="终端输出完整令牌而不打码")
+    _add_color_option(p_sync)
+    p_sync.set_defaults(func=cmd_sync)
+
+    p_status = sub.add_parser("status", help="查看当前登录状态、默认配置与最近会话坐标")
+    p_status.add_argument("--verify", action="store_true", help="联网重新同步并校验登录态")
+    p_status.add_argument("--allow-unauth", action="store_true", help="配合 --verify 允许无登录态探活")
+    p_status.add_argument("--show-secrets", action="store_true", help="显示明文账号与令牌")
+    _add_color_option(p_status)
+    p_status.set_defaults(func=cmd_status)
+
+    p_models = sub.add_parser("models", help="查看当前账号可用模型、默认配置与全部模型/effort 参数表")
+    p_models.add_argument("--refresh", action="store_true", help="重新向服务端请求实时可用模型清单")
+    p_models.add_argument("--allow-unauth", action="store_true", help="允许无登录态初始化探活")
+    _add_color_option(p_models)
+    p_models.set_defaults(func=cmd_models)
+
+    p_use = sub.add_parser("use", help="设置或重置默认的模型、effort、传输模式与 Agent 模式")
+    p_use.add_argument("-m", "--model", "--mode-category", dest="model", default=None, help="默认模型代号(如 carbon/neon/hydrogen)、类别或 16 位 modeId")
+    p_use.add_argument("--mode-id", default=None, help="默认 16 位十六进制 modeId（传 auto/clear 可清除）")
+    p_use.add_argument("-e", "--effort", "--thinking-level", dest="effort", default=None, help="默认思考强度 (auto/low/medium/high/max)")
+    p_use.add_argument("--mode", choices=("http", "webchannel"), default=None, help="默认传输模式")
+    p_use.add_argument("--feature-mode", choices=("auto", "remy", "janus", "vesper", "chat"), default=None, help="默认 Agent 子模式 (auto / remy / janus / vesper / chat)")
+    p_use.add_argument("--routing-variant-id", default=None, help="默认 routingVariantId")
+    p_use.add_argument("--reset", action="store_true", help="恢复为内置默认配置")
+    _add_color_option(p_use)
+    p_use.set_defaults(func=cmd_use)
+
+    p_chat = sub.add_parser("chat", help="发起 agx 对话（加 -i 可直接进入交互 TUI）")
+    p_chat.add_argument("prompt", nargs="?", help="发送给 Agent 的提示词文本（传 - 或留空可从标准输入管道读取）")
+    p_chat.add_argument("--dm", action="store_true", help="标记为 Agent Direct Message")
+    p_chat.add_argument("--continue", dest="cont", action="store_true", help="沿用上次缓存的会话继续对话")
+    p_chat.add_argument("--print-curl", action="store_true", help="打印脱敏后的可复现 curl 命令")
+    p_chat.add_argument("--raw", action="store_true", help="直接打印原始流式响应内容")
+    p_chat.add_argument(
+        "--output-format",
+        choices=("text", "json", "ndjson"),
+        default="text",
+        help="输出格式：text(默认终端排版) / json(单对象结构化JSON) / ndjson(流式事件JSON)",
+    )
+    p_chat.add_argument("--show-thoughts", action="store_true", help="实时展示模型思考过程摘要")
+    p_chat.add_argument("-i", "--interactive", action="store_true", help="进入全屏交互 TUI（非 TTY 自动回退行式交互）")
+    p_chat.add_argument("--classic", "--no-tui", dest="classic", action="store_true", help="配合 -i 强制使用经典行式 REPL")
+    _add_chat_runtime_options(p_chat)
+    p_chat.set_defaults(func=cmd_chat)
+
+    def _add_interactive_options(sp: argparse.ArgumentParser) -> None:
+        sp.add_argument("-c", "--continue", dest="cont", action="store_true", help="沿用上次缓存的会话继续对话")
+        sp.add_argument(
+            "--think",
+            choices=("expanded", "compact", "off"),
+            default="expanded",
+            help="思考过程显示方式: expanded(默认实时展开竖线块) / compact(单行摘要) / off(关闭)",
+        )
+        sp.add_argument("--classic", "--no-tui", dest="classic", action="store_true", help="禁用全屏 TUI，回退为经典行式 REPL")
+        sp.add_argument("--with-gateway", action="store_true", help="启动 TUI 时自动一并拉起本地 Vertex AI 兼容网关")
+        sp.add_argument("--gateway-port", type=int, default=None, help="配合 --with-gateway 指定本地网关监听端口")
+        _add_chat_runtime_options(sp)
+
+    p_tui = sub.add_parser("tui", help="启动全屏交互 TUI（默认入口，含实时 Thinking 面板与 Vertex AI 网关控制）")
+    _add_interactive_options(p_tui)
+    p_tui.set_defaults(func=cmd_tui)
+
+    p_repl = sub.add_parser("repl", help="进入交互模式（TTY 默认全屏 TUI，加 --classic 使用经典行式 REPL）")
+    _add_interactive_options(p_repl)
+    p_repl.set_defaults(func=cmd_repl)
+
+    def _cmd_resume(args: argparse.Namespace) -> int:
+        raw_t = str(getattr(args, "target", None) or "").strip()
+        if not getattr(args, "conversation_id", None):
+            if not raw_t:
+                args.conversation_id = "__PICK__"
+            else:
+                try:
+                    import interactive_support as _isup
+
+                    args.conversation_id = raw_t if _isup.is_direct_conversation_ref(raw_t) else f"__PICK__:{raw_t}"
+                except Exception:  # noqa: BLE001
+                    args.conversation_id = raw_t
+        return cmd_repl(args)
+
+    p_resume = sub.add_parser("resume", help="弹出 Gemini 网页历史会话列表，交互选择并直接续聊（也可直接传关键字/ID/分享链接）")
+    p_resume.add_argument("target", nargs="?", default=None, help="可选：搜索关键字、会话 ID、网页 URL 或分享短链")
+    _add_interactive_options(p_resume)
+    p_resume.set_defaults(func=_cmd_resume)
+
+    p_list = sub.add_parser("list", help="通过 batchexecute MaZiqc 列出 Agent 会话")
+    p_list.add_argument("--limit", type=int, default=10, help="拉取条数（默认 10）")
+    p_list.add_argument("--all", action="store_true", help="同时列出非 Agent 的全部 Gemini 会话")
+    p_list.add_argument("--allow-unauth", action="store_true", help="允许无登录态时探活")
+    _add_color_option(p_list)
+    p_list.set_defaults(func=cmd_list)
+
+    def _cmd_mcp_serve(args: argparse.Namespace) -> int:
+        if getattr(args, "http", False):
+            import mcp_http
+
+            cfg, _ = mcp_http.ensure_mcp_http_config(
+                host=args.host,
+                port=args.port,
+                read_only=True if args.read_only else None,
+                allow_query_token=True if args.allow_query_token else None,
+                idle_timeout_minutes=args.idle_timeout,
+            )
+            return mcp_http.run_foreground_server(cfg, write_pid=True, quiet=False, pal=get_palette(args))
+        import mcp_server
+
+        return mcp_server.serve_stdio()
+
+    p_mcp = sub.add_parser("mcp-serve", help="启动标准 MCP Server（默认本地 Stdio；加 --http 启动加固型远程 HTTP/SSE 网关）")
+    p_mcp.add_argument("--http", action="store_true", help="切换为加固型远程 Streamable HTTP + SSE 模式")
+    p_mcp.add_argument("--host", default=None, help="配合 --http 指定监听地址（默认 127.0.0.1）")
+    p_mcp.add_argument("--port", type=int, default=None, help="配合 --http 指定监听端口（默认 18088）")
+    p_mcp.add_argument("--read-only", action="store_true", help="配合 --http 强制只暴露只读 MCP 工具")
+    p_mcp.add_argument("--allow-query-token", action="store_true", help="配合 --http 允许短期子令牌走 ?token=")
+    p_mcp.add_argument("--idle-timeout", type=int, default=None, help="配合 --http 空闲自动熔断关停分钟数")
+    _add_color_option(p_mcp)
+    p_mcp.set_defaults(func=_cmd_mcp_serve)
+
+    def _cmd_mcp_worker(args: argparse.Namespace) -> int:
+        import mcp_server
+
+        return mcp_server.run_detached_worker(args.task_id, args.worker_token)
+
+    p_worker = sub.add_parser("_mcp-worker", help=argparse.SUPPRESS)
+    p_worker.add_argument("task_id")
+    p_worker.add_argument("worker_token")
+    p_worker.set_defaults(func=_cmd_mcp_worker)
+
+    try:
+        import user_config
+
+        user_config.register_config_subparser(sub, _add_color_option)
+    except ImportError:
+        pass
+
+    try:
+        import mcp_http
+
+        mcp_http.register_mcp_http_subparser(sub, _add_color_option)
+    except ImportError:
+        pass
+
+    try:
+        import vertex_gateway
+
+        vertex_gateway.register_gateway_subparser(sub, _add_color_option)
+    except ImportError:
+        pass
+
+    try:
+        import model_bridge
+
+        model_bridge.register_bridge_subparsers(sub, _add_color_option)
+    except ImportError:
+        pass
+
+    try:
+        import mcp_relay_agent
+
+        mcp_relay_agent.register_mcp_agent_subparser(sub, _add_color_option)
+    except ImportError:
+        pass
+
+    return parser
+
+
+def _route_cli_argv(argv: list[str]) -> list[str] | None:
+    """将裸调用与直接传参（如 `agx` 或 `agx -m carbon -e high`）路由到交互模式 repl。"""
+    if any(tok in ("-h", "--help") for tok in argv):
+        return argv
+    idx = 0
+    while idx < len(argv):
+        tok = argv[idx]
+        if tok == "--color":
+            idx += 2
+            continue
+        if tok.startswith("--color="):
+            idx += 1
+            continue
+        break
+    if idx >= len(argv):
+        if sys.stdin.isatty():
+            return ["repl", *argv]
+        return None
+    if argv[idx] not in KNOWN_SUBCOMMANDS and argv[idx].startswith("-"):
+        return ["repl", *argv]
+    return argv
+
+
+def _active_subcommand_token(routed: list[str]) -> str:
+    idx = 0
+    while idx < len(routed):
+        tok = routed[idx]
+        if tok == "--color":
+            idx += 2
+            continue
+        if tok.startswith("--color="):
+            idx += 1
+            continue
+        return tok
+    return ""
+
+
+def main(argv: list[str] | None = None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    routed = _route_cli_argv(raw_argv)
+    parser = build_parser()
+    if routed is None:
+        parser.print_help()
+        return 0
+    if _active_subcommand_token(routed) in ("launch", "wrap"):
+        if "--" in routed:
+            sep_idx = routed.index("--")
+            head_argv, dash_tail = routed[:sep_idx], routed[sep_idx + 1 :]
+        else:
+            head_argv, dash_tail = routed, []
+        args, unknown_extra = parser.parse_known_args(head_argv)
+        args.extra_client_args = [*unknown_extra, *dash_tail]
+    else:
+        args = parser.parse_args(routed)
+    if not getattr(args, "func", None):
+        parser.print_help()
+        return 0
+    try:
+        return args.func(args)
+    except Exception as exc:  # noqa: BLE001
+        print(f"执行出错: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

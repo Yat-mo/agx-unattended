@@ -1,0 +1,33 @@
+# Credentials & runtime session state (NEVER commit)
+cookie.txt
+cookie.txt.*
+!cookie.txt.example
+*.cookie
+session_state.json
+session_state.json.*
+.session_state.lock
+session.env
+gateway_config.json
+gateway.env
+gateway.pid
+gateway.log
+mcp_http_config.json
+.mcp_http_config.lock
+mcp_http.pid
+mcp_http.log
+mcp_http_audit.log
+.repl_history
+mcp_tasks/
+agx-export-*.md
+
+# Python & OS artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.DS_Store
+*.swp
+*.bak*
+*.tmp*
