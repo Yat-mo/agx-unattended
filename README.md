@@ -3,6 +3,7 @@
   <br/>
   <strong>agx</strong> · <strong>2× Your Antigravity &amp; Gemini Quota</strong>
   <p>Bridge your independent Gemini Web Agent pool (<code>4 Carbon · Deep Think</code>) into IDE/CLI <code>/model</code> selectors (OpenAI / Anthropic / Vertex), Antigravity Subagents, Tailscale HTTPS MCP &amp; Terminal TUI.</p>
+  <p><em>Fork notice:</em> this repository is a fork of the open-source <strong>agx</strong> Gemini Web bridge (MIT, see <a href="LICENSE">LICENSE</a>). On top of upstream it adds <strong>unattended MCP tasks</strong> (auto-confirm, opt-in <code>@file</code> inlining, result landing, session pool) — see <a href="#unattended-tasks-fork-addition-branch-featutility-unlock">Unattended tasks</a>. Everything else is upstream.</p>
   <p>
     <a href="README.md"><strong>English</strong></a> ·
     <a href="docs/README.zh-CN.md">简体中文</a> ·
