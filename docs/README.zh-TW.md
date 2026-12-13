@@ -81,4 +81,4 @@ agx chat "審閱 @src/mcp_http.py"                  # 單輪 CLI (@file 內嵌�
 | **192-bit 隱藏路徑** | 未命中前綴靜默回傳空體 `404` 並抹除 `Server` 標頭，CT 日誌掃描器零指紋可辨 |
 | **HMAC 限時/限權權杖** | `agt1` 短期權杖自動過期，支援 `readonly`/`CIDR` 綁定與 `revoke <jti>` 秒級撤銷，嚴禁永久主金鑰上 URL |
 | **Fail2Ban 與 Origin 隔離** | 5 次失敗封鎖 IP 15 分鐘；預設 `403` 攔截全部跨域 `Origin` 防止 CSRF 與 DNS Rebinding |
-| **零本機 Shell 與 `0600`** | 無本機任意 Shell 執行工具、MCP 不展開 `@file`、`154` 強制人工確認、60 分鐘閒置自動關停、憑證 `0600` 存於 `~/.config/agx/` |
+| **零本機 Shell 與 `0600`** | 無本機任意 Shell 執行工具；預設 MCP 不展開 `@file`、`154` 強制人工確認（`agx_task_start` 可按任務用 `auto_confirm` / `inline_local_files` 選擇放寬，見 [README「Unattended tasks」](../README.md#unattended-tasks-fork-addition-branch-featutility-unlock)）；60 分鐘閒置自動關停、憑證 `0600` 存於 `~/.config/agx/` |

@@ -121,4 +121,19 @@ agx chat "Audit @src/mcp_http.py"                # One-shot CLI (@file inlines l
 | **192-bit Stealth Path** | Unmatched paths return zero-body `404` with scrubbed `Server` headers (invisible to CT scanners) |
 | **HMAC Scoped TTL Tokens** | `agt1` tokens auto-expire, bind to `readonly` or client `CIDR`, support `revoke <jti>`, and ban master keys in URLs |
 | **Fail2Ban & Origin Guard** | 5 failures ban IP for 15m; cross-origin browser `Origin` headers blocked (`403`) against CSRF / DNS rebinding |
-| **No Arbitrary Shell & `0600`** | Zero local shell execution tools, no `@file` expansion in MCP, human `user_confirmed: true` gate on `154` cards, 60m idle auto-stop, and `0600` storage in `~/.config/agx/` |
+| **No Arbitrary Shell & `0600`** | Zero local shell execution tools; by default no `@file` expansion in MCP and a human `user_confirmed: true` gate on `154` cards (both can be relaxed per task with the opt-in switches below), 60m idle auto-stop, and `0600` storage in `~/.config/agx/` |
+
+## Unattended tasks (fork addition, branch `feat/utility-unlock`)
+
+The MCP task runtime can run Gemini Web Agent jobs without a human in the loop. Upstream defaults are unchanged; every relaxation is opt-in per task.
+
+| Switch | Default | What it does |
+|---|---|---|
+| `agx_task_start(auto_confirm=true)` | `false` | When the sandbox shows a `154` confirmation card, the worker submits the "允许 / Allow" button itself and keeps polling. Every auto-approval is appended to the task record (`approvals_auto`) and the task log; after 10 in one task it falls back to `needs_approval`. |
+| `agx_task_start(inline_local_files=true, project_dir=<dir>)` | `false` | Expands `@path` references in `prompt` against `project_dir` before sending, using the CLI's inliner (same credential, binary and size filters). |
+| `agx_task_reply` | — | Inherits `auto_confirm`, `inline_local_files` and `project_dir` from the previous round unless overridden. |
+| `agx_task_prepare(count)` | — | Pre-warms 1–5 agent conversations (each only replies `OK`); finished ones enter a FIFO pool in `~/.config/agx/task_pool.json`, and `agx_task_start` without `conversation` reuses one (`pool_conv_reused: true`). |
+
+Terminal tasks (`completed` / `needs_input` / `failed`) are written to `~/.config/agx/results/<task_id>.md` (`0600`) and `agx_task_status` returns `result_path`. On macOS one notification is posted per finished task (`AGX_NOTIFY=0` disables it). A task that fails with a quota or rate-limit code (`429`, `8`, `1030`, `1037`, `1087`, `RESOURCE_EXHAUSTED`) is flagged `quota_limited: true`; automatic account rotation is not implemented.
+
+Run this fork from source with Python ≥ 3.10 (macOS system `python3` is 3.9): `/opt/homebrew/bin/python3.12 src/__main__.py mcp-serve`. Offline unit tests: `python3.12 -m unittest discover -s tests`.

@@ -81,4 +81,4 @@ agx chat "Audite @src/mcp_http.py"               # CLI direct (@file joint un te
 | **Chemin furtif 192 bits** | `404` vide sans en-tête `Server` sur tout autre chemin (invisible aux scanners CT) |
 | **Jetons HMAC à TTL** | Jetons `agt1` temporaires avec `readonly`/`CIDR` et `revoke <jti>` ; clé maître interdite dans l'URL |
 | **Fail2Ban & Origin** | 5 échecs bannissent l'IP 15 min ; blocage `403` des en-têtes `Origin` contre CSRF et DNS rebinding |
-| **Zéro Shell local & `0600`** | Aucun outil shell arbitraire, pas d'`@file` via MCP, confirmation humaine sur `154`, arrêt après 60m d'inactivité et fichiers `0600` dans `~/.config/agx/` |
+| **Zéro Shell local & `0600`** | Aucun outil shell arbitraire ; par défaut pas d'`@file` via MCP et confirmation humaine sur `154` (assouplissable par tâche via `auto_confirm` / `inline_local_files` dans `agx_task_start`, voir [README « Unattended tasks »](../README.md#unattended-tasks-fork-addition-branch-featutility-unlock)), arrêt après 60m d'inactivité et fichiers `0600` dans `~/.config/agx/` |

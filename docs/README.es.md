@@ -81,4 +81,4 @@ agx chat "Revisa @src/mcp_http.py"               # CLI directo (@file adjunta te
 | **Ruta oculta 192-bit** | Rutas no válidas devuelven `404` vacío sin cabecera `Server` (invisible ante escáneres CT) |
 | **Tokens HMAC con TTL** | Tokens `agt1` autoexpirables con `readonly`/`CIDR` y `revoke <jti>`; clave maestra prohibida en URLs |
 | **Fail2Ban y Origin** | 5 fallos bloquean la IP 15 min; bloqueo `403` de `Origin` cruzado contra CSRF y DNS rebinding |
-| **Sin Shell local y `0600`** | Cero herramientas de shell arbitrario, sin `@file` en MCP, confirmación humana en `154`, apagado tras 60m inactivo y `0600` en `~/.config/agx/` |
+| **Sin Shell local y `0600`** | Cero herramientas de shell arbitrario; por defecto sin `@file` en MCP y confirmación humana en `154` (se puede relajar por tarea con `auto_confirm` / `inline_local_files` en `agx_task_start`, ver [README «Unattended tasks»](../README.md#unattended-tasks-fork-addition-branch-featutility-unlock)), apagado tras 60m inactivo y `0600` en `~/.config/agx/` |

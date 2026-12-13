@@ -81,4 +81,4 @@ agx chat "Prüfe @src/mcp_http.py"                # Direkt-CLI (@file bettet Tex
 | **192-Bit-Stealth-Pfad** | Falsche Pfade liefern leeres `404` ohne `Server`-Header (unsichtbar für CT-Scanner) |
 | **HMAC-TTL-Tokens** | `agt1`-Tokens laufen automatisch ab (`readonly`/`CIDR`, `revoke <jti>`); Master-Keys in URLs verboten |
 | **Fail2Ban & Origin-Schutz** | 5 Fehlversuche sperren IP für 15 Min.; Browser-`Origin` wird mit `403` gegen CSRF/DNS-Rebinding blockiert |
-| **Keine lokale Shell & `0600`** | Kein beliebiger Shell-Kanal, kein `@file` im MCP, Bestätigungspflicht bei `154`, Auto-Stop nach 60m Leerlauf und `0600` in `~/.config/agx/` |
+| **Keine lokale Shell & `0600`** | Kein beliebiger Shell-Kanal; standardmäßig kein `@file` im MCP und Bestätigungspflicht bei `154` (pro Aufgabe über `auto_confirm` / `inline_local_files` in `agx_task_start` lockerbar, siehe [README „Unattended tasks“](../README.md#unattended-tasks-fork-addition-branch-featutility-unlock)), Auto-Stop nach 60m Leerlauf und `0600` in `~/.config/agx/` |

@@ -84,4 +84,4 @@ agx chat "@src/mcp_http.py を監査"                # 単発 CLI (@file 添付;
 | **192-bit ステルスパス** | 未一致パスは空ボディ `404`（`Server` ヘッダ秘匿）を返し CT ログスキャナを無効化 |
 | **HMAC 期限付きトークン** | `agt1` トークンは自動失効・`readonly`/`CIDR` 制限・`revoke <jti>` 対応、マスターキーの URL 記載を禁止 |
 | **Fail2Ban と Origin 遮断** | 5 回失敗で IP を 15 分遮断；ブラウザ `Origin` を `403` 拒否し CSRF / DNS リバインディングを防止 |
-| **任意シェル非搭載・`0600`** | ローカルシェル実行ツール無し、MCP 内 `@file` 無効、`154` 承認必須、60 分無通信停止、`~/.config/agx/` は `0600` |
+| **任意シェル非搭載・`0600`** | ローカルシェル実行ツール無し、既定では MCP 内 `@file` 無効・`154` 承認必須（`agx_task_start` の `auto_confirm` / `inline_local_files` でタスク単位で緩和可、[README「Unattended tasks」](../README.md#unattended-tasks-fork-addition-branch-featutility-unlock) 参照）、60 分無通信停止、`~/.config/agx/` は `0600` |

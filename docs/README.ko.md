@@ -84,4 +84,4 @@ agx chat "@src/mcp_http.py 검토"                  # 단발성 CLI (@file 인�
 | **192-bit 스텔스 경로** | 경로 불일치 시 빈 본문 `404` 반환 및 `Server` 헤더 제거로 CT 로그 스캐너 탐지 차단 |
 | **HMAC 단기 제한 토큰** | `agt1` 토큰 자동 만료, `readonly`/`CIDR` 바인딩, `revoke <jti>` 즉시 폐기, 마스터 키 URL 노출 금지 |
 | **Fail2Ban 및 Origin 차단** | 5회 실패 시 15분 IP 차단; 브라우저 교차 `Origin` `403` 차단으로 CSRF 및 DNS 리바인딩 방어 |
-| **로컬 셸 미포함 및 `0600`** | 임의 셸 실행 도구 없음, MCP `@file` 비활성화, `154` 카드 사용자 승인 강제, 60분 유휴 자동 종료, `~/.config/agx/` `0600` 보호 |
+| **로컬 셸 미포함 및 `0600`** | 임의 셸 실행 도구 없음, 기본적으로 MCP `@file` 비활성화 및 `154` 카드 사용자 승인 강제 (`agx_task_start`의 `auto_confirm` / `inline_local_files`로 작업 단위 완화 가능, [README «Unattended tasks»](../README.md#unattended-tasks-fork-addition-branch-featutility-unlock) 참고), 60분 유휴 자동 종료, `~/.config/agx/` `0600` 보호 |

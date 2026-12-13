@@ -121,4 +121,4 @@ agx chat "审阅 @src/mcp_http.py"                  # 单轮对话 (@file 内联
 | **192-bit 隐藏路径** | 未命中随机路径前缀一律静默返回空体 `404` 并抹除 `Server` 头，CT 日志扫描器零指纹可辨 |
 | **HMAC 限时/限权令牌** | `agt1` 短期令牌自动过期，支持绑定 `readonly` 或来源 `CIDR` 及 `revoke <jti>` 秒级吊销，严禁永久主密钥上 URL |
 | **Fail2Ban 与 Origin 隔离** | 5 次失败自动封禁 IP 15 分钟；默认 `403` 拦截全部浏览器跨域 `Origin`，阻断 CSRF 与 DNS Rebinding |
-| **零本地 Shell 与 `0600`** | 无任何本机任意 Shell 执行工具、MCP 层不展开 `@file`、`154` 高危卡强制人工确认、60 分钟空闲自动关停、凭证全量 `0600` 存于 `~/.config/agx/` |
+| **零本地 Shell 与 `0600`** | 无任何本机任意 Shell 执行工具；默认 MCP 层不展开 `@file`、`154` 高危卡强制人工确认（`agx_task_start` 可按任务用 `auto_confirm` / `inline_local_files` 选择放宽，见 [README「Unattended tasks」](../README.md#unattended-tasks-fork-addition-branch-featutility-unlock)）；60 分钟空闲自动关停、凭证全量 `0600` 存于 `~/.config/agx/` |
