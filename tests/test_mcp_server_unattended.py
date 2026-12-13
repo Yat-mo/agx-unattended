@@ -5,8 +5,10 @@
 """
 from __future__ import annotations
 
+import atexit
 import json
 import os
+import shutil
 import sys
 import tempfile
 import unittest
@@ -19,6 +21,7 @@ sys.path.insert(0, str(TESTS_DIR.parent / "src"))
 # 必须在导入 mcp_server（它会在导入时解析 BASE_DIR）之前设置。
 os.environ["AGX_HOME"] = tempfile.mkdtemp(prefix="agx-unattended-test-")
 os.environ["AGX_NOTIFY"] = "0"
+atexit.register(shutil.rmtree, os.environ["AGX_HOME"], ignore_errors=True)
 
 import mcp_server as ms  # noqa: E402
 
