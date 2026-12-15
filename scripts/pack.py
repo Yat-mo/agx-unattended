@@ -11,10 +11,12 @@ so builds are 100% reproducible and leak zero build-machine fingerprints.
 
 from __future__ import annotations
 
+import argparse
 import base64
 import hashlib
 import io
 import os
+import sys
 import zipfile
 from pathlib import Path
 
@@ -27,14 +29,17 @@ MODULES = (
     "__main__.py",
     "agx_cli.py",
     "chrome_cookie.py",
+    "doctor.py",
     "interactive_support.py",
     "mcp_http.py",
     "mcp_relay_agent.py",
     "mcp_server.py",
     "model_bridge.py",
+    "ops_telemetry.py",
     "tui_app.py",
     "user_config.py",
     "vertex_gateway.py",
+    "version.py",
 )
 
 BASH_TEMPLATE = """#!/usr/bin/env bash
@@ -107,29 +112,73 @@ def build_deterministic_zip_bytes() -> bytes:
     return buf.getvalue()
 
 
-def main() -> int:
-    BIN_DIR.mkdir(parents=True, exist_ok=True)
+def check_modules_complete() -> list[str]:
+    """Return any top-level src/*.py files missing from MODULES."""
+    on_disk = sorted(p.name for p in SRC_DIR.glob("*.py") if p.is_file())
+    registered = set(MODULES)
+    return [name for name in on_disk if name not in registered]
+
+
+def build_artifacts() -> tuple[bytes, bytes, str, str]:
     zip_bytes = build_deterministic_zip_bytes()
     binary_bytes = b"#!/usr/bin/env python3\n" + zip_bytes
     sha256_hex = hashlib.sha256(binary_bytes).hexdigest()
     short_hash = sha256_hex[:12]
-
-    out_bin = BIN_DIR / "agx"
-    out_bin.write_bytes(binary_bytes)
-    os.chmod(out_bin, 0o755)
-
     b64_lines = base64.encodebytes(zip_bytes).decode("ascii").strip()
-    bash_script = (
+    bash_bytes = (
         BASH_TEMPLATE.replace("__SHA256__", sha256_hex)
         .replace("__SHORT_HASH__", short_hash)
         .replace("__BASE64_PAYLOAD__", b64_lines)
+        .encode("utf-8")
     )
+    return binary_bytes, bash_bytes, sha256_hex, short_hash
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Build or verify bundled bin/agx artifacts.")
+    parser.add_argument(
+        "--check",
+        action="store_true",
+        help="Verify MODULES completeness and that bin/agx and bin/agx.sh match src/ without writing.",
+    )
+    args = parser.parse_args(argv)
+
+    missing_modules = check_modules_complete()
+    if missing_modules:
+        print(
+            f"pack.py: unregistered src/*.py modules not in MODULES: {', '.join(missing_modules)}",
+            file=sys.stderr,
+        )
+        return 1
+
+    binary_bytes, bash_bytes, _sha256_hex, short_hash = build_artifacts()
+    out_bin = BIN_DIR / "agx"
     out_sh = BIN_DIR / "agx.sh"
-    out_sh.write_bytes(bash_script.encode("utf-8"))
+
+    if args.check:
+        stale: list[str] = []
+        if not out_bin.is_file() or out_bin.read_bytes() != binary_bytes:
+            stale.append(str(out_bin.relative_to(REPO_ROOT)))
+        if not out_sh.is_file() or out_sh.read_bytes() != bash_bytes:
+            stale.append(str(out_sh.relative_to(REPO_ROOT)))
+        if stale:
+            print(
+                f"pack.py --check FAILED: stale bundled artifacts ({', '.join(stale)}). "
+                "Run `python3 scripts/pack.py` to refresh.",
+                file=sys.stderr,
+            )
+            return 1
+        print(f"pack.py --check OK (sha256={short_hash}..., {len(MODULES)} modules)")
+        return 0
+
+    BIN_DIR.mkdir(parents=True, exist_ok=True)
+    out_bin.write_bytes(binary_bytes)
+    os.chmod(out_bin, 0o755)
+    out_sh.write_bytes(bash_bytes)
     os.chmod(out_sh, 0o755)
 
     print(f"Built standalone binary : {out_bin.relative_to(REPO_ROOT)} ({len(binary_bytes):,} bytes, sha256={short_hash}...)")
-    print(f"Built standalone bash   : {out_sh.relative_to(REPO_ROOT)} ({len(bash_script):,} bytes)")
+    print(f"Built standalone bash   : {out_sh.relative_to(REPO_ROOT)} ({len(bash_bytes):,} bytes)")
     return 0
 
 

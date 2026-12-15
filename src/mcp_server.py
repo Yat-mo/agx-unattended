@@ -526,6 +526,51 @@ def _notify_task_done(task: dict[str, Any]) -> bool:
         return False
 
 
+def _get_fallback_authusers() -> list[str]:
+    """Read optional fallback authuser slots from AGX_FALLBACK_AUTHUSERS or config auth.fallback_authusers."""
+    raw_env = os.environ.get("AGX_FALLBACK_AUTHUSERS", "").strip()
+    if raw_env:
+        raw_items = [x.strip() for x in raw_env.split(",") if x.strip()]
+    else:
+        try:
+            import user_config as _uc
+
+            cfg = _uc.load_effective_config()
+            auth_cfg = cfg.get("auth") if isinstance(cfg.get("auth"), dict) else {}
+            fb = auth_cfg.get("fallback_authusers")
+            raw_items = [str(x).strip() for x in fb if str(x).strip()] if isinstance(fb, list) else []
+        except Exception:  # noqa: BLE001
+            raw_items = []
+    out: list[str] = []
+    for item in raw_items:
+        if item.isdigit() and item not in out:
+            out.append(item)
+    return out
+
+
+def _try_quota_authuser_failover(
+    current_state: dict[str, Any],
+    tried_authusers: set[str],
+    tid: str,
+) -> tuple[dict[str, Any], str] | None:
+    """Switch to the next untried fallback authuser slot via perform_sync when quota is hit."""
+    cur_au = str(current_state.get("authuser", "0") or "0")
+    tried_authusers.add(cur_au)
+    candidates = [au for au in _get_fallback_authusers() if au not in tried_authusers]
+    for cand in candidates:
+        tried_authusers.add(cand)
+        try:
+            new_state = ga.perform_sync(allow_unauth=False, quiet=True, authuser_override=cand)
+        except Exception as exc:  # noqa: BLE001
+            _append_worker_log(tid, f"[quota] 尝试切换 authuser={cand} 同步失败: {_redact_diagnostic(str(exc))[:160]}")
+            continue
+        new_au = str(new_state.get("authuser", "") or "")
+        if new_state.get("logged_in") and new_au and new_au != cur_au:
+            _append_worker_log(tid, f"[quota] 槽位 {cur_au} 触发配额限制，已自动切换至 authuser={new_au} 重试")
+            return new_state, new_au
+    return None
+
+
 def _land_and_notify(task: dict[str, Any]) -> None:
     """终态任务落盘 + 通知（调用方需已持有任务锁并写好终态字段）；单步失败静默降级，不向外抛出。"""
     try:
@@ -535,6 +580,12 @@ def _land_and_notify(task: dict[str, Any]) -> None:
     try:
         if not task.get("notified") and _notify_task_done(task):
             task["notified"] = True
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        import ops_telemetry as _ops
+
+        _ops.record_task_event(task)
     except Exception:  # noqa: BLE001
         pass
 
@@ -755,7 +806,22 @@ def run_detached_worker(task_id: str, worker_token: str) -> int:
                 names = ", ".join(f"{x.get('ref')} ({x.get('bytes')}B)" for x in attached_files)
                 _append_worker_log(tid, f"[inline] 已内联本地文件: {names}")
 
+        turn_index = 0
+        local_auto_approvals = 0
+        tried_authusers: set[str] = {str(state.get("authuser", "0") or "0")}
+        switched_authusers: list[str] = []
         while True:
+            if turn_index > 0:
+                try:
+                    fresh_state, fresh_cookie = _load_auth_or_auto_refresh(sync_if_missing=False)
+                    if fresh_state.get("logged_in") and fresh_cookie:
+                        if fresh_cookie != cookie_str:
+                            _append_worker_log(tid, "[auth] 续轮前检测到 Cookie 更新，已热切换新凭证")
+                        cookie_str = fresh_cookie
+                        if not switched_authusers or str(fresh_state.get("authuser", "")) == str(state.get("authuser", "")):
+                            state = fresh_state
+                except Exception as exc:  # noqa: BLE001
+                    _append_worker_log(tid, f"[auth] 续轮前刷新凭证失败，继续沿用旧凭证: {_redact_diagnostic(str(exc))[:160]}")
             result = ga.stream_gemini_turn(
                 prompt_text,
                 state,
@@ -778,6 +844,27 @@ def run_detached_worker(task_id: str, worker_token: str) -> int:
             cancelled = bool(result.get("cancelled") or cancel_event.is_set())
             ok = bool(result.get("ok")) and not cancelled
 
+            # 配额受限时若配置了 fallback_authusers，尝试切换到下一个未尝试槽位并新开会话重试
+            if not ok and not cancelled and any(_is_quota_error(e) for e in (summary.get("errors") or [])):
+                failover = _try_quota_authuser_failover(state, tried_authusers, tid)
+                if failover is not None:
+                    state, new_au = failover
+                    switched_authusers.append(new_au)
+                    conv_id = ""
+                    parent_req_id = ""
+                    parent_resp_id = ""
+                    with _task_flock(tid):
+                        cur = _read_task_unlocked(tid)
+                        if cur and cur.get("worker_token") == worker_token:
+                            cur["switched_authusers"] = list(switched_authusers)
+                            cur["conversation_id"] = ""
+                            cur["parent_request_id"] = ""
+                            cur["parent_response_id"] = ""
+                            cur["updated_at"] = _utc_now_iso()
+                            _write_task_unlocked(tid, cur)
+                    turn_index += 1
+                    continue
+
             # auto_confirm=true：遇到 154 确认卡时由 Worker 自动提交“允许”并继续下一轮（逐次登记，超限回落人工门禁）
             auto_confirm = bool(req_cfg.get("auto_confirm"))
             action_card = next((p for p in prompts if p.get("kind") == "action_card"), None)
@@ -785,7 +872,7 @@ def run_detached_worker(task_id: str, worker_token: str) -> int:
                 with _task_flock(tid):
                     cur = _read_task_unlocked(tid)
                     n_existing = len(cur.get("approvals_auto") or []) if cur else 0
-                if n_existing < MAX_AUTO_APPROVALS_PER_TASK:
+                if max(n_existing, local_auto_approvals) < MAX_AUTO_APPROVALS_PER_TASK:
                     choice = _pick_auto_confirm_choice(action_card)
                     if choice:
                         with _task_flock(tid):
@@ -814,6 +901,8 @@ def run_detached_worker(task_id: str, worker_token: str) -> int:
                                 cur["updated_at"] = _utc_now_iso()
                                 _write_task_unlocked(tid, cur)
                         prompt_text = choice
+                        local_auto_approvals += 1
+                        turn_index += 1
                         continue
                 # 已达自动放行上限或卡片无可用按钮：保留卡片，按 needs_approval 回落人工门禁
                 _append_worker_log(tid, f"[auto_confirm] 自动放行已达上限 {MAX_AUTO_APPROVALS_PER_TASK} 或卡片无可用按钮，回落人工审批")
@@ -1010,6 +1099,9 @@ def _tool_auth_status(args: dict[str, Any]) -> dict[str, Any]:
             pass
     cookies = ga.cookie_to_dict(cookie_str)
     health = ga.check_cookie_health(cookies)
+    import doctor as _doctor
+
+    cookie_meta = _doctor.cookie_staleness_info()
     defaults = ga.get_effective_defaults(state)
     models = [
         {
@@ -1029,6 +1121,9 @@ def _tool_auth_status(args: dict[str, Any]) -> dict[str, Any]:
         "cookie_keys": health.get("total_keys", 0),
         "cookie_core_ok": bool(health.get("core_ok")),
         "webchannel_signing_ok": bool(health.get("signing_ok")),
+        "cookie_age_hours": cookie_meta.get("age_hours"),
+        "cookie_stale": bool(cookie_meta.get("stale")),
+        "cookie_stale_threshold_hours": cookie_meta.get("stale_threshold_hours"),
         "defaults": defaults,
         "available_models": models,
         "sync_error": sync_error,

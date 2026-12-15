@@ -423,5 +423,125 @@ class WorkerFailureLandingTests(unittest.TestCase):
         notify.assert_called_once()
 
 
+class CookieSelfHealingAndQuotaMatrixTests(unittest.TestCase):
+    def test_auto_confirm_reloads_rotated_cookie_before_next_turn(self) -> None:
+        task_id = "gt_cookie_rotate"
+        _write_task(task_id, "tok", {"prompt": "run", "auto_confirm": True, "timeout": 60})
+        ms._task_log_path(task_id).write_text("", encoding="utf-8")
+
+        seen_cookies: list[str] = []
+        auth_seq = iter([
+            ({"logged_in": True, "at": "at1"}, "cookie_v1"),
+            ({"logged_in": True, "at": "at2"}, "cookie_v2"),
+        ])
+        turns = iter([
+            {
+                "ok": True,
+                "summary": {
+                    "text": "need approval",
+                    "conversationId": "c_rot1",
+                    "requestId": "r1",
+                    "responseId": "resp1",
+                    "interactive_prompts": [_action_card()],
+                },
+            },
+            {
+                "ok": True,
+                "summary": {
+                    "text": "done with rotated cookie",
+                    "conversationId": "c_rot1",
+                    "requestId": "r2",
+                    "responseId": "resp2",
+                    "interactive_prompts": [],
+                },
+            },
+        ])
+
+        def fake_stream(prompt, state, cookie_str, **kwargs):
+            seen_cookies.append(cookie_str)
+            return next(turns)
+
+        with mock.patch.object(ms, "_load_auth_or_auto_refresh", side_effect=lambda **kw: next(auth_seq)), \
+             mock.patch.object(ms.ga, "stream_gemini_turn", side_effect=fake_stream), \
+             mock.patch.object(ms, "_notify_task_done", return_value=True):
+            rc = ms.run_detached_worker(task_id, "tok")
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(seen_cookies, ["cookie_v1", "cookie_v2"])
+        with ms._task_flock(task_id):
+            task = ms._read_task_unlocked(task_id)
+        self.assertEqual(task["status"], "completed")
+        self.assertEqual(task["display_text"], "done with rotated cookie")
+
+    def test_auto_confirm_keeps_old_cookie_if_mid_chain_reload_raises(self) -> None:
+        task_id = "gt_cookie_reload_err"
+        _write_task(task_id, "tok", {"prompt": "run", "auto_confirm": True, "timeout": 60})
+        ms._task_log_path(task_id).write_text("", encoding="utf-8")
+
+        seen_cookies: list[str] = []
+        calls = {"n": 0}
+
+        def flaky_auth(**kw):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return ({"logged_in": True}, "cookie_v1")
+            raise OSError("transient disk error")
+
+        turns = iter([
+            {
+                "ok": True,
+                "summary": {
+                    "text": "step 1",
+                    "conversationId": "c_rot2",
+                    "interactive_prompts": [_action_card()],
+                },
+            },
+            {
+                "ok": True,
+                "summary": {"text": "finished", "conversationId": "c_rot2", "interactive_prompts": []},
+            },
+        ])
+
+        def fake_stream(prompt, state, cookie_str, **kwargs):
+            seen_cookies.append(cookie_str)
+            return next(turns)
+
+        with mock.patch.object(ms, "_load_auth_or_auto_refresh", side_effect=flaky_auth), \
+             mock.patch.object(ms.ga, "stream_gemini_turn", side_effect=fake_stream), \
+             mock.patch.object(ms, "_notify_task_done", return_value=True):
+            rc = ms.run_detached_worker(task_id, "tok")
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(seen_cookies, ["cookie_v1", "cookie_v1"])
+
+    def test_quota_error_table_driven_matrix(self) -> None:
+        positive_codes = sorted(ms.ga.QUOTA_ERROR_CODES)
+        shapes = [
+            lambda c: {"code": c},
+            lambda c: {"status": c},
+            lambda c: {"details": [{"metadata": {"bard_error_code": c}}]},
+            lambda c: {"extensions": {"status": {"code": c}}},
+            lambda c: {"extensions": {"status": {"details": [{"metadata": {"bard_error_code": c}}]}}},
+        ]
+        for code in positive_codes:
+            for idx, make_shape in enumerate(shapes):
+                with self.subTest(code=code, shape=idx):
+                    self.assertTrue(ms._is_quota_error(make_shape(code)))
+
+        negative_cases = [
+            None,
+            "",
+            "RESOURCE_EXHAUSTED",
+            {"code": "0"},
+            {"code": "16"},
+            {"status": "UNAUTHENTICATED"},
+            {"details": [{"metadata": {"bard_error_code": "404"}}]},
+            {"extensions": {"status": {"details": []}}},
+        ]
+        for idx, case in enumerate(negative_cases):
+            with self.subTest(negative=idx):
+                self.assertFalse(ms._is_quota_error(case))
+
+
 if __name__ == "__main__":
     unittest.main()
