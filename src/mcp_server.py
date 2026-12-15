@@ -51,8 +51,8 @@ MAX_WAIT_SECONDS = 25.0
 MAX_AUTO_APPROVALS_PER_TASK = 10
 # 终态落盘与通知：needs_approval 是可续跑的暂停态，不落盘、不通知。
 TERMINAL_LAND_STATUSES = ("completed", "needs_input", "failed")
-# 额度/频控错误码（与 agx_cli.format_error_code 的提示保持同一组），命中时任务标记 quota_limited。
-QUOTA_ERROR_CODES = frozenset({"429", "8", "1030", "1037", "1087", "RESOURCE_EXHAUSTED"})
+# 额度/频控错误码（与 agx_cli.error_hint_for_code 共用同一组常量），命中时任务标记 quota_limited。
+QUOTA_ERROR_CODES = ga.QUOTA_ERROR_CODES
 # 会话预热池：上限、每条预热会话的启动提示。
 MAX_POOL_SIZE = 8
 MAX_POOL_PREPARE_COUNT = 5
@@ -342,6 +342,7 @@ def _reconcile_task_unlocked(task_id: str, task: dict[str, Any]) -> dict[str, An
     if err_msg not in errs:
         errs.append(err_msg)
     task["errors"] = errs
+    _land_and_notify(task)
     _write_task_unlocked(task_id, task)
     return task
 
@@ -489,23 +490,53 @@ def _land_task_result(task: dict[str, Any]) -> str:
 
 
 def _notify_task_done(task: dict[str, Any]) -> bool:
-    """macOS 通知一次（AGX_NOTIFY=0 关闭；非 macOS 恒为 False）。"""
+    """macOS 通知一次（AGX_NOTIFY=0 关闭；非 macOS 恒为 False）。
+
+    正文与标题经 argv 传给 osascript，模型回复中的引号/反斜杠不会被拼进 AppleScript 源码
+    （防止注入与语法错误）；检查 returncode，脚本执行失败时返回 False，调用方不会误以为已通知。
+    """
     if sys.platform != "darwin" or os.environ.get("AGX_NOTIFY", "1").strip() == "0":
         return False
     try:
         status = str(task.get("status") or "")
         title = f"agx {status}"
-        body = str(task.get("display_text") or task.get("text") or task.get("errors") or "")[:180].replace("\n", " ")
-        subprocess.run(
-            ["osascript", "-e", f'display notification "{body}" with title "{title}"'],
+        body = str(task.get("display_text") or task.get("text") or "")
+        if not body.strip():
+            errs = task.get("errors") or []
+            body = "; ".join(str(e) for e in errs) if isinstance(errs, list) else str(errs)
+            if status == "failed" and body:
+                body = f"任务失败: {_redact_diagnostic(body)}"
+        body = body[:180].replace("\n", " ")
+        proc = subprocess.run(
+            [
+                "osascript",
+                "-e", "on run argv",
+                "-e", "display notification (item 1 of argv) with title (item 2 of argv)",
+                "-e", "end run",
+                body,
+                title,
+            ],
             timeout=5,
             check=False,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
-        return True
+        return proc.returncode == 0
     except (OSError, subprocess.SubprocessError):
         return False
+
+
+def _land_and_notify(task: dict[str, Any]) -> None:
+    """终态任务落盘 + 通知（调用方需已持有任务锁并写好终态字段）；单步失败静默降级，不向外抛出。"""
+    try:
+        task["result_path"] = _land_task_result(task)
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        if not task.get("notified") and _notify_task_done(task):
+            task["notified"] = True
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def _pool_file() -> Path:
@@ -564,7 +595,11 @@ def _pool_size() -> int:
 
 
 def _is_quota_error(err: Any) -> bool:
-    return isinstance(err, dict) and str(err.get("code") or "").strip() in QUOTA_ERROR_CODES
+    # 真实 Gemini Web 错误的 code 常藏在 details[].metadata.bard_error_code、
+    # extensions[].status.details[] 或顶层 status 键，统一经 format_error_code 拆解。
+    if not isinstance(err, dict):
+        return False
+    return ga.format_error_code(err) in QUOTA_ERROR_CODES
 
 
 def _append_worker_log(task_id: str, line: str) -> None:
@@ -844,9 +879,7 @@ def run_detached_worker(task_id: str, worker_token: str) -> int:
                 _pool_push(str(cur["conversation_id"]))
                 _append_worker_log(tid, f"[pool] 预热会话已入池: {cur['conversation_id']}")
             if final_status in TERMINAL_LAND_STATUSES:
-                cur["result_path"] = _land_task_result(cur)
-                if not cur.get("notified") and _notify_task_done(cur):
-                    cur["notified"] = True
+                _land_and_notify(cur)
             _write_task_unlocked(tid, cur)
         _sync_relay_from_completed_task(cur)
         return 0 if ok else 1
@@ -859,6 +892,9 @@ def run_detached_worker(task_id: str, worker_token: str) -> int:
                 cur["worker_pid"] = 0
                 cur["errors"] = [err_detail]
                 cur["updated_at"] = _utc_now_iso()
+                # failed 与正常终态一样落盘并通知（cancelled 不在 TERMINAL_LAND_STATUSES 内，不通知）
+                if cur["status"] in TERMINAL_LAND_STATUSES:
+                    _land_and_notify(cur)
                 _write_task_unlocked(tid, cur)
         traceback.print_exc(file=sys.stderr)
         return 1
@@ -1115,7 +1151,9 @@ def _tool_task_start(args: dict[str, Any]) -> dict[str, Any]:
     wait_s = max(0.0, min(float(args.get("wait_seconds", 0.0) or 0.0), MAX_WAIT_SECONDS))
     conv_target = str(args.get("conversation") or "").strip()
     pool_conv_reused = False
-    if not conv_target:
+    # 预热任务（pool_prime）本身不吃池：否则 agx_task_prepare 会把现有会话 pop 走，
+    # 预热完成后又推回同一条 id（dedup），池大小原地踏步。
+    if not conv_target and not bool(args.get("pool_prime", False)):
         conv_target = _pool_pop()
         pool_conv_reused = bool(conv_target)
     auto_confirm = bool(args.get("auto_confirm", False))

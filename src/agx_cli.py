@@ -3115,11 +3115,15 @@ def format_error_code(err: dict[str, Any]) -> str:
     return str(code)
 
 
+# 额度/频控错误码：error_hint_for_code 与 mcp_server 的 quota_limited 判定共用同一组。
+QUOTA_ERROR_CODES = frozenset({"429", "8", "1030", "1037", "1087", "RESOURCE_EXHAUSTED"})
+
+
 def error_hint_for_code(code_str: str) -> str:
     """针对常见服务端错误码给出中文排障建议。"""
     if code_str in ("1061", "7", "16", "401", "403", "UNAUTHENTICATED", "PERMISSION_DENIED"):
         return "（提示：当前未登录、Cookie 已失效或该账号无权限，请重新运行 `agx login`）"
-    if code_str in ("429", "8", "1030", "1037", "1087", "RESOURCE_EXHAUSTED"):
+    if code_str in QUOTA_ERROR_CODES:
         return "（提示：触发额度/频控限制，可稍后重试或切换 `-m fast`）"
     return ""
 

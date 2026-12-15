@@ -165,12 +165,47 @@ class ResultLandingTests(unittest.TestCase):
             self.assertFalse(ms._notify_task_done(task))
         with mock.patch.dict(os.environ, {"AGX_NOTIFY": "1"}), \
              mock.patch.object(ms.sys, "platform", "darwin"), \
-             mock.patch.object(ms.subprocess, "run") as run:
+             mock.patch.object(ms.subprocess, "run", return_value=mock.Mock(returncode=0)) as run:
             self.assertTrue(ms._notify_task_done(task))
             self.assertEqual(run.call_count, 1)
             script = run.call_args.args[0][-1]
             self.assertIn("agx completed", script)
             self.assertNotIn("\n", script.split('with title')[0])
+
+    def test_notify_passes_untrusted_body_via_argv_not_applescript_source(self) -> None:
+        nasty = 'he said "hi" and C:\\path\nnext line'
+        task = {"task_id": "gt_x", "status": "completed", "display_text": nasty}
+        with mock.patch.dict(os.environ, {"AGX_NOTIFY": "1"}), \
+             mock.patch.object(ms.sys, "platform", "darwin"), \
+             mock.patch.object(ms.subprocess, "run", return_value=mock.Mock(returncode=0)) as run:
+            self.assertTrue(ms._notify_task_done(task))
+        argv = run.call_args.args[0]
+        self.assertEqual(argv[0], "osascript")
+        # 正文原样经 argv 传入，绝不拼进 AppleScript 源码
+        self.assertEqual(argv[-2], 'he said "hi" and C:\\path next line')
+        self.assertEqual(argv[-1], "agx completed")
+        script_src = " ".join(str(x) for x in argv[1:-2])
+        self.assertNotIn('"', script_src)
+        self.assertNotIn("hi", script_src)
+
+    def test_notify_returns_false_when_osascript_fails(self) -> None:
+        task = {"task_id": "gt_x", "status": "completed", "display_text": "done"}
+        with mock.patch.dict(os.environ, {"AGX_NOTIFY": "1"}), \
+             mock.patch.object(ms.sys, "platform", "darwin"), \
+             mock.patch.object(ms.subprocess, "run", return_value=mock.Mock(returncode=1)):
+            self.assertFalse(ms._notify_task_done(task))
+
+    def test_failed_notify_body_states_failure_and_redacted_reason(self) -> None:
+        task = {"task_id": "gt_x", "status": "failed",
+                "errors": ["RuntimeError: boom", "__Secure-1PSID=supersecretvalue"]}
+        with mock.patch.dict(os.environ, {"AGX_NOTIFY": "1"}), \
+             mock.patch.object(ms.sys, "platform", "darwin"), \
+             mock.patch.object(ms.subprocess, "run", return_value=mock.Mock(returncode=0)) as run:
+            self.assertTrue(ms._notify_task_done(task))
+        body = run.call_args.args[0][-2]
+        self.assertIn("任务失败", body)
+        self.assertIn("RuntimeError: boom", body)
+        self.assertNotIn("supersecretvalue", body)
 
     def test_render_marks_down_sections(self) -> None:
         md = ms._render_result_markdown({
@@ -233,10 +268,6 @@ class TaskStartPlumbingTests(unittest.TestCase):
         self.assertEqual(props["auto_confirm"]["default"], False)
         self.assertEqual(props["inline_local_files"]["default"], False)
         self.assertIn("project_dir", props)
-
-
-if __name__ == "__main__":
-    unittest.main()
 
 
 class PoolAndQuotaTests(unittest.TestCase):
@@ -305,3 +336,92 @@ class PoolAndQuotaTests(unittest.TestCase):
 
     def test_tool_list_contains_prepare(self) -> None:
         self.assertIn("agx_task_prepare", {t["name"] for t in ms.TOOL_DEFINITIONS})
+
+    def test_quota_detection_covers_nested_error_shapes(self) -> None:
+        # 顶层 code
+        self.assertTrue(ms._is_quota_error({"code": "429"}))
+        # 顶层 status（Google API 形态）
+        self.assertTrue(ms._is_quota_error({"status": "RESOURCE_EXHAUSTED"}))
+        # details[].metadata.bard_error_code
+        self.assertTrue(ms._is_quota_error({"details": [{"metadata": {"bard_error_code": "1037"}}]}))
+        # extensions[].status.details[]
+        self.assertTrue(ms._is_quota_error({"extensions": {"status": {"details": [{"metadata": {"bard_error_code": 8}}]}}}))
+        # extensions.status.code
+        self.assertTrue(ms._is_quota_error({"extensions": {"status": {"code": "RESOURCE_EXHAUSTED"}}}))
+        # 非 quota 码 / 非 dict 不误报
+        self.assertFalse(ms._is_quota_error({"code": "16"}))
+        self.assertFalse(ms._is_quota_error({"message": "no code here"}))
+        self.assertFalse(ms._is_quota_error("429"))
+
+    def test_nested_quota_error_marks_the_task(self) -> None:
+        task = self._prime_worker(
+            {"prompt": "heavy", "timeout": 60},
+            [{"ok": False, "summary": {"errors": [
+                {"status": "RESOURCE_EXHAUSTED", "message": "quota",
+                 "details": [{"metadata": {"bard_error_code": "1037"}}]}]}}],
+        )
+        self.assertEqual(task["status"], "failed")
+        self.assertTrue(task["quota_limited"])
+
+    def test_prepare_with_nonempty_pool_keeps_existing_ids_and_grows_the_pool(self) -> None:
+        ms._pool_push("c_aaa100000001")
+        ms._pool_push("c_bbb200000002")
+        with mock.patch.object(ms, "_cleanup_expired_tasks"), \
+             mock.patch.object(ms, "_load_auth_or_auto_refresh", return_value=({"logged_in": True}, "cookie")), \
+             mock.patch.object(ms, "_spawn_detached_worker", return_value=1):
+            result = ms._tool_task_prepare({"count": 2})
+        # 预热任务不吃池：现有会话不被 pop 走
+        self.assertEqual(ms._pool_size(), 2)
+        for item in result["prepared"]:
+            with ms._task_flock(item["task_id"]):
+                t = ms._read_task_unlocked(item["task_id"])
+            self.assertFalse(t.get("pool_conv_reused"))
+        # 预热 worker 完成后新会话入池 → 池增长
+        self._prime_worker({"prompt": "warm", "pool_prime": True, "timeout": 60},
+                           [{"ok": True, "summary": {"text": "OK", "conversationId": "c_ccc300000003"}}])
+        self.assertEqual(ms._pool_size(), 3)
+        self.assertEqual(ms._pool_pop(), "c_aaa100000001")  # 仍按 FIFO
+
+
+class WorkerFailureLandingTests(unittest.TestCase):
+    def test_worker_exception_lands_and_notifies_failure(self) -> None:
+        task_id = "gt_worker_boom"
+        _write_task(task_id, "tok", {"prompt": "跑测试", "timeout": 60})
+        ms._task_log_path(task_id).write_text("", encoding="utf-8")
+        notified: list[dict] = []
+
+        def fake_stream(*args, **kwargs):
+            raise RuntimeError("boom")
+
+        with mock.patch.object(ms, "_load_auth_or_auto_refresh", return_value=({"logged_in": True}, "cookie")), \
+             mock.patch.object(ms.ga, "stream_gemini_turn", side_effect=fake_stream), \
+             mock.patch.object(ms, "_notify_task_done", side_effect=lambda t: notified.append(dict(t)) or True):
+            rc = ms.run_detached_worker(task_id, "tok")
+        self.assertEqual(rc, 1)
+        with ms._task_flock(task_id):
+            task = ms._read_task_unlocked(task_id)
+        self.assertEqual(task["status"], "failed")
+        self.assertTrue(task.get("result_path"))
+        content = Path(task["result_path"]).read_text(encoding="utf-8")
+        self.assertIn("failed", content)
+        self.assertIn("boom", content)
+        self.assertTrue(task.get("notified"))
+        self.assertEqual(len(notified), 1)
+        self.assertEqual(notified[0]["status"], "failed")
+        self.assertIn("boom", "; ".join(notified[0].get("errors") or []))
+
+    def test_reconcile_lands_and_notifies_dead_worker_task(self) -> None:
+        task_id = "gt_reconcile_dead"
+        _write_task(task_id, "tok", {"prompt": "x"}, worker_pid=0, round_started_ts=0.0)
+        with mock.patch.object(ms, "_notify_task_done", return_value=True) as notify:
+            with ms._task_flock(task_id):
+                t = ms._read_task_unlocked(task_id)
+                t = ms._reconcile_task_unlocked(task_id, t)
+        self.assertEqual(t["status"], "failed")
+        self.assertTrue(t.get("result_path"))
+        self.assertTrue(t.get("notified"))
+        notify.assert_called_once()
+
+
+if __name__ == "__main__":
+    unittest.main()
