@@ -2483,17 +2483,54 @@ def print_effective_chat_meta(
 class GraphQLArrayStreamParser:
     """对齐 bg3_mountIsland.js Bs 的增量流式 GraphQL JSON 数组解析器。"""
 
+    _start = re.compile(r"[{\]]")
+    _structural = re.compile(r'["\\{}\[\]]')
+    # 常规帧在少量传输块内结束。限制重试次数，避免超长帧或极小分块反复解码。
+    _max_retries = 6
+
     def __init__(self) -> None:
         self.started = False
         self.done = False
         self.prefix = ""
-        self.item_chars: list[str] = []
+        self._decoder = json.JSONDecoder()
+        self._pending = ""
+        self._retries = 0
+        self._parts: list[str] = []
         self.depth = 0
         self.in_string = False
         self.escaped = False
 
+    def _scan_item(self, data: str, start: int) -> int:
+        """慢路径：只扫描新到的结构符号，跨块保留引号、转义及嵌套状态。"""
+        skip = start + int(self.escaped)
+        self.escaped = False
+        for match in self._structural.finditer(data, skip):
+            if match.start() < skip:
+                continue
+            ch = match[0]
+            if self.in_string:
+                if ch == "\\":
+                    skip = match.end() + 1
+                    self.escaped = skip > len(data)
+                elif ch == '"':
+                    self.in_string = False
+            elif ch == '"':
+                self.in_string = True
+            elif ch in "{[":
+                self.depth += 1
+            elif ch in "}]":
+                self.depth -= 1
+                if not self.depth:
+                    return match.end()
+        return len(data)
+
     def push(self, chunk: str) -> list[dict[str, Any]]:
         if not chunk or self.done:
+            return []
+        # 超长字符串内没有引号或反斜杠时，整块都是正文（包括跨块转义的首字符）。
+        if self.in_string and '"' not in chunk and "\\" not in chunk:
+            self.escaped = False
+            self._parts.append(chunk)
             return []
         data = chunk
         if not self.started:
@@ -2510,49 +2547,45 @@ class GraphQLArrayStreamParser:
             self.prefix = ""
             self.started = True
 
+        if self._pending:
+            data = self._pending + data
+            self._pending = ""
         emitted: list[dict[str, Any]] = []
-        for ch in data:
-            if self.done:
-                break
-            if self.depth > 0:
-                self.item_chars.append(ch)
-                if self.in_string:
-                    if self.escaped:
-                        self.escaped = False
-                    elif ch == "\\":
-                        self.escaped = True
-                    elif ch == '"':
-                        self.in_string = False
+        pos = 0
+        while pos < len(data):
+            if not self.depth:
+                marker = self._start.search(data, pos)
+                if marker is None:
+                    break
+                if marker[0] == "]":
+                    self.done = True
+                    break
+                pos = marker.start()
+                try:
+                    item, pos = self._decoder.raw_decode(data, pos)
+                except json.JSONDecodeError as exc:
+                    # 正常分块常落在回答字符串中。其他错误不能直接等待，
+                    # 坏帧之后可能紧跟着同一块里的完整好帧。
+                    if self._retries < self._max_retries and exc.msg.startswith("Unterminated string"):
+                        self._pending = data[pos:]
+                        self._retries += 1
+                        break
+                else:
+                    self._retries = 0
+                    emitted.append(item)  # 起点一定是 {
                     continue
-                if ch == '"':
-                    self.in_string = True
-                    continue
-                if ch in "{[":
-                    self.depth += 1
-                    continue
-                if ch in "}]":
-                    self.depth -= 1
-                    if self.depth == 0:
-                        raw_item = "".join(self.item_chars)
-                        self.item_chars.clear()
-                        try:
-                            parsed = json.loads(raw_item)
-                        except json.JSONDecodeError:
-                            continue
-                        if isinstance(parsed, dict):
-                            emitted.append(parsed)
-                continue
+                self._retries = 0
 
-            if ch in " \t\r\n,":
-                continue
-            if ch == "]":
-                self.done = True
-                break
-            if ch == "{":
-                self.item_chars = [ch]
-                self.depth = 1
-                self.in_string = False
-                self.escaped = False
+            end = self._scan_item(data, pos)
+            self._parts.append(data[pos:end])
+            pos = end
+            if not self.depth:
+                raw = "".join(self._parts)
+                self._parts.clear()
+                try:
+                    emitted.append(self._decoder.decode(raw))
+                except json.JSONDecodeError:
+                    pass  # 仅跳过已闭合的坏帧
         return emitted
 
 
@@ -2883,26 +2916,43 @@ _TOKEN_SCAN_RE = re.compile(
 )
 
 
+class _GeminiTokenCounter:
+    """累计快照只重扫末词和新增内容；改写时回到全文。"""
+
+    def __init__(self) -> None:
+        self._text = ""
+        self._pos = 0
+        self._prefix = 0.0
+
+    def count(self, text: str) -> int:
+        if not text.startswith(self._text):
+            self._pos, self._prefix = 0, 0.0
+        total = self._prefix
+        # 记录末词之前的原始累加值，不能先取整或减掉末词（会引入浮点误差）。
+        for m in _TOKEN_SCAN_RE.finditer(text, self._pos):
+            self._pos, self._prefix = m.start(), total
+            c0 = ord(text[self._pos])
+            if c0 >= 0x3040:
+                total += 0.68
+            elif (65 <= c0 <= 90) or (97 <= c0 <= 122):
+                ln = m.end() - self._pos
+                total += 1.0 if ln <= 4 else (1.0 + (ln - 4) / 4.2)
+            elif 48 <= c0 <= 57:
+                total += (m.end() - self._pos + 2) // 3
+            elif c0 == 10:
+                total += 0.5
+            else:
+                total += 0.65
+        # 只有英文单词和数字串继续增长时，已有部分的权重才会变化。
+        if not (text and text[-1].isascii() and text[-1].isalnum()):
+            self._pos, self._prefix = len(text), total
+        self._text = text
+        return max(1, round(total)) if text else 0
+
+
 def estimate_gemini_tokens(text: str) -> int:
     """零依赖估算 Gemini SentencePiece 256k 词表下的 Token 数量（兼顾中英日韩、代码与数学符号）。"""
-    if not text:
-        return 0
-    total = 0.0
-    for m in _TOKEN_SCAN_RE.finditer(text):
-        tok = m.group(0)
-        c0 = ord(tok[0])
-        if c0 >= 0x3040:
-            total += 0.68
-        elif (65 <= c0 <= 90) or (97 <= c0 <= 122):
-            ln = len(tok)
-            total += 1.0 if ln <= 4 else (1.0 + (ln - 4) / 4.2)
-        elif 48 <= c0 <= 57:
-            total += max(1, (len(tok) + 2) // 3)
-        elif c0 == 10:
-            total += 0.5
-        else:
-            total += 0.65
-    return max(1, int(round(total)))
+    return _GeminiTokenCounter().count(text) if text else 0
 
 
 def format_token_count_short(count: int) -> str:
@@ -2933,6 +2983,8 @@ class StreamSpeedTracker:
         self.visible_thought_tokens: int = 0
         self._last_text_len: int = 0
         self._last_thought_chars: int = 0
+        self._answer_counter = _GeminiTokenCounter()
+        self._thought_counter = _GeminiTokenCounter()
         self._samples: list[tuple[float, int]] = []
         self.live_tps: float = 0.0
         self.peak_tps: float = 0.0
@@ -2949,13 +3001,13 @@ class StreamSpeedTracker:
             joined_th = "\n".join(str(x) for x in thoughts if x)
             if len(joined_th) > self._last_thought_chars:
                 self._last_thought_chars = len(joined_th)
-                self.visible_thought_tokens = estimate_gemini_tokens(joined_th)
+                self.visible_thought_tokens = self._thought_counter.count(joined_th)
 
         txt = str(snap.get("text") or "")
         if txt and len(txt) > self._last_text_len:
             self._last_text_len = len(txt)
             self.output_chars = len(txt)
-            cur_toks = estimate_gemini_tokens(txt)
+            cur_toks = self._answer_counter.count(txt)
             if cur_toks < self.output_tokens:
                 cur_toks = self.output_tokens
             self.output_tokens = cur_toks
@@ -2990,7 +3042,7 @@ class StreamSpeedTracker:
             now = time.monotonic()
             self._last_text_len = len(final_text)
             self.output_chars = len(final_text)
-            self.output_tokens = max(self.output_tokens, estimate_gemini_tokens(final_text))
+            self.output_tokens = max(self.output_tokens, self._answer_counter.count(final_text))
             if self.first_text_ts is None:
                 self.first_text_ts = now
                 self.first_text_tokens = self.output_tokens

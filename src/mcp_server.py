@@ -24,13 +24,14 @@ import hashlib
 import json
 import os
 import re
+import select
 import signal
 import subprocess
 import sys
 import time
 import traceback
 import uuid
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -1002,22 +1003,53 @@ def _make_sigterm_cancel_event() -> Any:
     return ev
 
 
+def _watch_task_file(task_id: str, resources: ExitStack) -> select.kqueue | None:
+    """在任务锁内订阅当前文件，避免读完到订阅之间错过 worker 的原子替换。"""
+    if not hasattr(select, "kqueue"):
+        return None
+    try:
+        task_file = resources.enter_context(_task_json_path(task_id).open("rb"))
+        queue = select.kqueue()
+        resources.callback(queue.close)
+        change = select.kevent(
+            task_file.fileno(), filter=select.KQ_FILTER_VNODE,
+            flags=select.KQ_EV_ADD | select.KQ_EV_ONESHOT,
+            fflags=select.KQ_NOTE_DELETE | select.KQ_NOTE_RENAME | select.KQ_NOTE_WRITE,
+        )
+        queue.control([change], 0, 0)
+        return queue
+    except OSError:
+        return None  # 不支持文件事件的文件系统仍可使用轮询
+
+
 def _wait_task_briefly(task_id: str, wait_seconds: float) -> dict[str, Any]:
-    """在安全上限内短暂等待任务收敛，兼顾短任务单次完成与长任务不超时。"""
+    """事件只负责唤醒；以锁内重读的账本为准，最多每 400ms 复查一次存活。"""
     cap = max(0.0, min(float(wait_seconds or 0.0), MAX_WAIT_SECONDS))
     deadline = time.monotonic() + cap
     while True:
-        with _task_flock(task_id):
-            t = _read_task_unlocked(task_id)
-            if t is None:
-                raise ValueError(f"未找到任务: {task_id}")
-            t = _reconcile_task_unlocked(task_id, t)
-        if t.get("status") != "running":
-            _sync_relay_from_completed_task(t)
-            return t
-        if time.monotonic() >= deadline:
-            return t
-        time.sleep(min(0.4, max(0.05, deadline - time.monotonic())))
+        # 每次 os.replace 都更换 inode，必须对新文件重新订阅。
+        with ExitStack() as resources:
+            with _task_flock(task_id):
+                t = _read_task_unlocked(task_id)
+                if t is None:
+                    raise ValueError(f"未找到任务: {task_id}")
+                t = _reconcile_task_unlocked(task_id, t)
+                if t.get("status") != "running":
+                    break
+                if time.monotonic() >= deadline:
+                    return t
+                queue = _watch_task_file(task_id, resources)
+            wake_by = min(deadline, time.monotonic() + 0.4)
+            if queue is not None:
+                try:
+                    events = queue.control(None, 1, max(0.0, wake_by - time.monotonic()))
+                    if not events or not (events[0].flags & select.KQ_EV_ERROR):
+                        continue
+                except OSError:
+                    pass
+        time.sleep(max(0.0, wake_by - time.monotonic()))
+    _sync_relay_from_completed_task(t)
+    return t
 
 
 def _public_task_view(task: dict[str, Any], *, max_text_chars: int = 16000) -> dict[str, Any]:
